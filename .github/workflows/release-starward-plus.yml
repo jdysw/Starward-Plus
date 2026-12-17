@@ -1,0 +1,120 @@
+name: Release Starward+ (Release & Scoop)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（例如 0.19.6.3，不含 v 前缀）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2025-vs2026
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Resolve Version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ inputs.version }}".Trim().TrimStart('v')
+          } else {
+            $v = "${{ github.ref_name }}".Trim().TrimStart('v')
+          }
+          if ([string]::IsNullOrWhiteSpace($v)) {
+            throw "Version cannot be empty."
+          }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+          echo "tag=v$v" >> $env:GITHUB_OUTPUT
+          echo "asset=StarwardPlus-$v-win-x64.zip" >> $env:GITHUB_OUTPUT
+          echo "download_url=https://github.com/${{ github.repository }}/releases/download/v$v/StarwardPlus-$v-win-x64.zip" >> $env:GITHUB_OUTPUT
+
+      - name: Install .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Publish & Package Zip
+        shell: pwsh
+        run: |
+          & ./scoop/publish-scoop.ps1 `
+            -Version "${{ steps.ver.outputs.version }}" `
+            -Configuration Release `
+            -Runtime win-x64 `
+            -DownloadUrl "${{ steps.ver.outputs.download_url }}"
+
+      - name: Create or Update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $ver = "${{ steps.ver.outputs.version }}"
+          $zip = "publish/scoop/${{ steps.ver.outputs.asset }}"
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $notes = @"
+          ## Starward+ $tag
+
+          ### 安装 / 更新方式
+          - **Scoop 更新**：
+            ``````powershell
+            scoop update starward-plus
+            ``````
+          - **Scoop 首次安装**：
+            ``````powershell
+            scoop install https://raw.githubusercontent.com/${{ github.repository }}/main/scoop/starward-plus.json
+            ``````
+          - **便携版**：下载 ``${{ steps.ver.outputs.asset }}`` 解压后运行 ``Starward.exe``
+
+          ### SHA256
+          ``$hash``
+          "@
+
+          $exists = $false
+          gh release view $tag --repo "${{ github.repository }}" 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+
+          if ($exists) {
+            gh release upload $tag $zip --repo "${{ github.repository }}" --clobber
+            gh release edit $tag --repo "${{ github.repository }}" --title "Starward+ $tag" --notes $notes
+          } else {
+            gh release create $tag $zip --repo "${{ github.repository }}" --title "Starward+ $tag" --notes $notes
+          }
+
+      - name: Update Scoop Manifest on main
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          $ver = "${{ steps.ver.outputs.version }}"
+          $manifestContent = Get-Content -Path "scoop/starward-plus.json" -Raw
+
+          git fetch origin main
+          git checkout main
+          git reset --hard origin/main
+
+          Set-Content -Path "scoop/starward-plus.json" -Value $manifestContent -Encoding UTF8 -NoNewline
+          $scriptText = Get-Content -Path "scoop/publish-scoop.ps1" -Raw
+          $scriptText = $scriptText -replace '\[string\]\$Version\s*=\s*"[^"]+"', "[string]`$Version = `"$ver`""
+          Set-Content -Path "scoop/publish-scoop.ps1" -Value $scriptText -Encoding UTF8 -NoNewline
+
+          git add scoop/starward-plus.json scoop/publish-scoop.ps1
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "chore(scoop): update manifest for v$ver [skip ci]"
+            git push origin main
+          }

@@ -3,7 +3,8 @@
 param(
     [string]$Version = "0.19.6.2",
     [string]$Configuration = "Release",
-    [string]$Runtime = "win-x64"
+    [string]$Runtime = "win-x64",
+    [string]$DownloadUrl = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -58,7 +59,7 @@ $manifestPath = Join-Path $PSScriptRoot "starward-plus.json"
 if (Test-Path $manifestPath) {
     $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
     $manifest.version = $Version
-    $manifest.architecture.'64bit'.url = $zipPath
+    $manifest.architecture.'64bit'.url = if ([string]::IsNullOrWhiteSpace($DownloadUrl)) { $zipPath } else { $DownloadUrl }
     $manifest.architecture.'64bit'.hash = $hash
     $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path $manifestPath -Encoding UTF8
     Write-Host "Updated manifest: $manifestPath" -ForegroundColor Green
