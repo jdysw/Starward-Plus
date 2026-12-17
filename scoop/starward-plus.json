@@ -5,8 +5,8 @@
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "D:\\Dev\\Projects\\Starward\\publish\\scoop\\StarwardPlus-0.19.6.2-win-x64.zip",
-      "hash": "49079c918a41b5544ce3f9a67a40c78995509e94b0eb203046140875a9c2c2de"
+      "url": "https://github.com/jdysw/Starward-Plus/releases/download/v0.19.6.2/StarwardPlus-0.19.6.2-win-x64.zip",
+      "hash": "5d9693cdae7b92dbc63e8254f79cd17208c130981c212b6c4960a8ee7f4f80f2"
     }
   },
   "bin": "Starward.exe",
