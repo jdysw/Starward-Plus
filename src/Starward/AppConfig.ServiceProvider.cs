@@ -29,6 +29,7 @@ using Starward.Features.GameRecord.Planet;
 using Starward.Features.GameRecord.StarRail;
 using Starward.Features.GameRecord.ZZZ;
 using Starward.Features.Passport;
+using Starward.Features.Platforms;
 using Starward.Features.PlayTime;
 using Starward.Features.Screenshot;
 using Starward.Features.SelfQuery;
@@ -36,6 +37,8 @@ using Starward.Features.Update;
 using Starward.Features.Widget;
 using Starward.GameInstall;
 using Starward.GameInstall.HotUpdate;
+using Starward.Platforms;
+using Starward.Platforms.Custom;
 using Starward.Setup.Core;
 using System;
 using System.IO;
@@ -92,6 +95,9 @@ public static partial class AppConfig
                                op.AllowStaleOnReadOnly = true;
                                op.FactorySoftTimeout = TimeSpan.FromSeconds(5);
                            });
+
+        sc.AddSingleton<ICustomGameStore, SqliteCustomGameStore>();
+        sc.AddStarwardPlatforms();
 
         sc.AddSingleton<HoYoPlayService>();
         sc.AddSingleton<HoYoPlayClient>();

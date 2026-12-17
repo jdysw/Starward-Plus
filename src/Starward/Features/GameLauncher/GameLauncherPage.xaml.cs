@@ -11,6 +11,7 @@ using Starward.Features.Background;
 using Starward.Features.CloudGame;
 using Starward.Features.GameInstall;
 using Starward.Features.Overlay;
+using Starward.Features.Platforms;
 using Starward.Features.ViewHost;
 using Starward.GameInstall;
 using Starward.Helpers;
@@ -628,6 +629,11 @@ public sealed partial class GameLauncherPage : PageBase
     {
         try
         {
+            if (await PlatformInstallDialog.TryShowForThirdPartyAsync(CurrentGameId, GameInstallPath, this.XamlRoot))
+            {
+                CheckGameVersion();
+                return;
+            }
             if (_gameInstallTask is null)
             {
                 await new InstallGameDialog { CurrentGameId = CurrentGameId, XamlRoot = this.XamlRoot, }.ShowAsync();
@@ -649,6 +655,11 @@ public sealed partial class GameLauncherPage : PageBase
     {
         try
         {
+            if (await PlatformInstallDialog.TryShowForThirdPartyAsync(CurrentGameId, GameInstallPath, this.XamlRoot))
+            {
+                CheckGameVersion();
+                return;
+            }
             if (!Directory.Exists(GameInstallPath))
             {
                 CheckGameVersion();
@@ -674,6 +685,11 @@ public sealed partial class GameLauncherPage : PageBase
     {
         try
         {
+            if (await PlatformInstallDialog.TryShowForThirdPartyAsync(CurrentGameId, GameInstallPath, this.XamlRoot, isPredownload: true))
+            {
+                CheckGameVersion();
+                return;
+            }
             if (_gameInstallTask is null)
             {
                 await new PreDownloadDialog { CurrentGameId = this.CurrentGameId, XamlRoot = this.XamlRoot }.ShowAsync();
@@ -717,6 +733,11 @@ public sealed partial class GameLauncherPage : PageBase
     {
         try
         {
+            if (await PlatformInstallDialog.TryShowForThirdPartyAsync(CurrentGameId, GameInstallPath, this.XamlRoot))
+            {
+                CheckGameVersion();
+                return;
+            }
             if (localGameVersion is not null && latestGameVersion > localGameVersion)
             {
                 GameInstallProgress? task = await _gameInstallService.StartUpdateAsync(CurrentGameId, GameInstallPath!, UnloadCancellationToken);

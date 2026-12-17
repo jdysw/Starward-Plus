@@ -31,7 +31,7 @@ public sealed partial class AdvancedSetting : PageBase
     #region 转为安装版
 
 
-    public bool ShowPortableMigration => AppConfig.IsPortable && !AppConfig.IsAppInRemovableStorage;
+    public bool ShowPortableMigration => AppConfig.IsPortable && !AppConfig.IsAppInRemovableStorage && !AppConfig.IsScoopManaged;
 
     public string MigrationTargetFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Starward");
 

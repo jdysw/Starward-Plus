@@ -27,6 +27,7 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\Starward.Core\Starward.Core.csproj" />
+		<ProjectReference Include="..\Starward.Platforms\Starward.Platforms.csproj" />
 		<ProjectReference Include="..\Starward.Setup.Core\Starward.Setup.Core.csproj" />
 	</ItemGroup>
 	

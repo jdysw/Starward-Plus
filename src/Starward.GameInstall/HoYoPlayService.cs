@@ -5,6 +5,7 @@ using Starward.Core.HoYoPlay;
 using Starward.Core.Passport;
 using Starward.GameInstall.Service;
 using Starward.GameInstall.Sophon;
+using Starward.Platforms;
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Globalization;
@@ -26,6 +27,8 @@ public class HoYoPlayService
 
     private readonly IHttpClientFactory _httpClientFactory;
 
+    private readonly PlatformRegistry? _platformRegistry;
+
     private readonly ConcurrentDictionary<GameId, IHoYoPlayClient> _clients;
 
     private readonly ReadOnlyCollection<string> _tags = [nameof(HoYoPlayService)];
@@ -33,12 +36,13 @@ public class HoYoPlayService
     private readonly FusionCacheEntryOptions _skipL2CacheOptions;
 
 
-    public HoYoPlayService(ILogger<HoYoPlayService> logger, IServiceProvider serviceProvider, IFusionCache cache, IHttpClientFactory httpClientFactory)
+    public HoYoPlayService(ILogger<HoYoPlayService> logger, IServiceProvider serviceProvider, IFusionCache cache, IHttpClientFactory httpClientFactory, PlatformRegistry? platformRegistry = null)
     {
         _logger = logger;
         _serviceProvider = serviceProvider;
         _cache = cache;
         _httpClientFactory = httpClientFactory;
+        _platformRegistry = platformRegistry;
         _clients = new();
         RestoreClients();
         _skipL2CacheOptions = _cache.CreateEntryOptions().SetSkipDistributedCache(true, true);
@@ -55,9 +59,7 @@ public class HoYoPlayService
             {
                 foreach (var item in store)
                 {
-                    IHoYoPlayClient client = item.LauncherConfig.IsBeta
-                        ? new HoYoPlayBetaClient(_serviceProvider.GetRequiredService<HttpClient>()) { LauncherConfig = item.LauncherConfig, Language = CultureInfo.CurrentUICulture.Name, PassportUserInfo = this.PassportUserInfo }
-                        : new HoYoPlayClient(_serviceProvider.GetRequiredService<HttpClient>()) { LauncherConfig = item.LauncherConfig, Language = CultureInfo.CurrentUICulture.Name };
+                    IHoYoPlayClient client = CreateClientForLauncher(item.LauncherConfig);
                     foreach (var gameId in item.GameIds)
                     {
                         _clients[gameId] = client;
@@ -148,14 +150,24 @@ public class HoYoPlayService
 
 
 
+    private IHoYoPlayClient CreateClientForLauncher(LauncherConfig config)
+    {
+        string lang = CultureInfo.CurrentUICulture.Name;
+        if (_platformRegistry?.TryCreateClient(config, lang) is IHoYoPlayClient platformClient)
+        {
+            return platformClient;
+        }
+        return config.IsBeta
+            ? new HoYoPlayBetaClient(_serviceProvider.GetRequiredService<HttpClient>()) { LauncherConfig = config, Language = lang, PassportUserInfo = this.PassportUserInfo }
+            : new HoYoPlayClient(_serviceProvider.GetRequiredService<HttpClient>()) { LauncherConfig = config, Language = lang };
+    }
+
     public async Task UpdateLauncherClientMapAsync(IEnumerable<LauncherConfig> launcherConfigs, CancellationToken cancellation = default)
     {
         List<(GameId GameId, IHoYoPlayClient Client)> list = new();
         await Parallel.ForEachAsync(launcherConfigs, cancellation, async (config, token) =>
         {
-            IHoYoPlayClient client = config.IsBeta
-                ? new HoYoPlayBetaClient(_serviceProvider.GetRequiredService<HttpClient>()) { LauncherConfig = config, Language = CultureInfo.CurrentUICulture.Name, PassportUserInfo = this.PassportUserInfo }
-                : new HoYoPlayClient(_serviceProvider.GetRequiredService<HttpClient>()) { LauncherConfig = config, Language = CultureInfo.CurrentUICulture.Name };
+            IHoYoPlayClient client = CreateClientForLauncher(config);
             List<GameInfo> games = await client.GetGameInfoAsync(cancellation).ConfigureAwait(false);
             await _cache.SetAsync($"{nameof(GameInfo)}_{config.Id}", games, _cache.CreateEntryOptions().SetFailSafe(true, TimeSpan.MaxValue), tags: _tags, token: cancellation).ConfigureAwait(false);
             lock (list)

@@ -1831,10 +1831,10 @@
     <value>Starward 和 HoYoPlay (米哈游启动器) 的预下载文件不兼容，无法互相识别。</value>
   </data>
   <data name="WelcomeView_DearPlayerWelcomeToStarward" xml:space="preserve">
-    <value>亲爱的玩家，欢迎来到 Starward！</value>
+    <value>亲爱的玩家，欢迎来到 Starward+！</value>
   </data>
   <data name="WelcomeView_WelcomeToStarwardDescription" xml:space="preserve">
-    <value>这是一个专为米哈游旗下游戏打造的启动器，帮助您轻松管理游戏，享受更好的体验。</value>
+    <value>这是一个基于 Starward 扩展的多平台游戏启动器，支持米哈游全系、多款热门 PC 游戏及自定义本地游戏，帮助您轻松管理游戏，享受更好的体验。</value>
   </data>
   <data name="WelcomeView_SelectUserDataFolderDescription" xml:space="preserve">
     <value>您的所有个人数据将会被存储在以下文件夹中，它很重要，您也可以点击下方的按键选择其他文件夹。</value>
@@ -1855,7 +1855,7 @@
     <value>已安装</value>
   </data>
   <data name="WelcomeView_StarwardStart" xml:space="preserve">
-    <value>Starward，启动！</value>
+    <value>Starward+，启动！</value>
   </data>
   <data name="GameSelector_ClickToSelectOrSwitchGame" xml:space="preserve">
     <value>点击此处选择或切换游戏</value>
@@ -2151,7 +2151,7 @@
     <value>高动态范围</value>
   </data>
   <data name="WelcomeView_IfStarwardTakesALongTimeToStartItIsRecommendedToDisableSmartAppControlInWindowsSecurity" xml:space="preserve">
-    <value>如果 Starward 启动时间过长，建议关闭 Windows 安全中心的智能应用控制功能。</value>
+    <value>如果 Starward+ 启动时间过长，建议关闭 Windows 安全中心的智能应用控制功能。</value>
   </data>
   <data name="WelcomeView_OpenWindowsSecurity" xml:space="preserve">
     <value>打开 Windows 安全中心</value>

@@ -25,6 +25,8 @@ public static partial class AppConfig
 
     public static bool IsPortable => InstallType is InstallType.Portable;
 
+    public static bool IsScoopManaged { get; private set; }
+
     public static bool IsAppInRemovableStorage { get; private set; }
 
     public static string CacheFolder { get; private set; }
@@ -55,7 +57,20 @@ public static partial class AppConfig
             string portableExe = Path.Join(parentFolder, "Starward.exe");
             string portableVersion = Path.Join(parentFolder, "version.ini");
 
-            if (Directory.Exists(parentFolder) && (File.Exists(portableExe) || File.Exists(portableVersion)))
+            // Scoop / single-folder portable detection:
+            // Scoop installs apps flat into <scoop>\apps\<app>\current\ alongside manifest.json (or our .scoop / .portable / config.ini marker).
+            string baseDir = AppContext.BaseDirectory;
+            IsScoopManaged = File.Exists(Path.Join(baseDir, ".scoop")) || File.Exists(Path.Join(baseDir, "manifest.json"));
+            bool isFlatPortable = IsScoopManaged
+                || File.Exists(Path.Join(baseDir, ".portable"))
+                || File.Exists(Path.Join(baseDir, "config.ini"));
+
+            if (isFlatPortable)
+            {
+                InstallType = InstallType.Portable;
+                ConfigPath = Path.Combine(baseDir, "config.ini");
+            }
+            else if (Directory.Exists(parentFolder) && (File.Exists(portableExe) || File.Exists(portableVersion)))
             {
                 InstallType = InstallType.Portable;
                 StarwardPortableLauncherExecutePath = portableExe;
@@ -66,7 +81,28 @@ public static partial class AppConfig
                 }
             }
 
-            if (IsAppInRemovableStorage && IsPortable)
+            if (isFlatPortable)
+            {
+                string? customCache = null;
+                if (File.Exists(ConfigPath))
+                {
+                    string cfgText = File.ReadAllText(ConfigPath);
+                    var cacheMatch = Regex.Match(cfgText, @"CacheFolder=(.+)");
+                    if (cacheMatch.Success)
+                    {
+                        customCache = cacheMatch.Groups[1].Value.Trim();
+                        if (!string.IsNullOrWhiteSpace(customCache) && !Path.IsPathFullyQualified(customCache))
+                        {
+                            customCache = Path.GetFullPath(customCache, baseDir);
+                        }
+                    }
+                }
+                CacheFolder = !string.IsNullOrWhiteSpace(customCache)
+                    ? customCache
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Starward");
+                try { Directory.CreateDirectory(CacheFolder); } catch { }
+            }
+            else if (IsAppInRemovableStorage && IsPortable)
             {
                 CacheFolder = Path.Combine(parentFolder!, ".cache");
                 ConfigPath = Path.Combine(parentFolder!, "config.ini");
@@ -104,6 +140,10 @@ public static partial class AppConfig
                 if (!string.IsNullOrWhiteSpace(userDataFolder) && !Path.IsPathFullyQualified(userDataFolder))
                 {
                     userDataFolder = Path.GetFullPath(userDataFolder, Path.GetDirectoryName(ConfigPath)!);
+                }
+                if (isFlatPortable && !string.IsNullOrWhiteSpace(userDataFolder) && !Directory.Exists(userDataFolder))
+                {
+                    try { Directory.CreateDirectory(userDataFolder); } catch { }
                 }
             }
 

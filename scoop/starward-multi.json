@@ -1,0 +1,40 @@
+{
+  "version": "0.19.6.1",
+  "description": "Starward+ — Multi-platform WinUI 3 game launcher based on Starward (miHoYo, Kuro, Hypergryph, Manjuu, Neverness, Silver Palace & custom local PC games).",
+  "homepage": "https://github.com/jdysw/Starward-Plus",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/jdysw/Starward-Plus/releases/download/v0.19.6.1/StarwardPlus-0.19.6.1-win-x64.zip",
+      "hash": ""
+    }
+  },
+  "bin": "Starward.exe",
+  "shortcuts": [
+    [
+      "Starward.exe",
+      "Starward+"
+    ]
+  ],
+  "persist": [
+    "config.ini",
+    "Data",
+    "Cache"
+  ],
+  "post_install": [
+    "$exe = \"$dir\\Starward.exe\"",
+    "New-Item -Path 'HKCU:\\Software\\Classes\\Starward\\Shell\\Open\\Command' -Force | Out-Null",
+    "Set-ItemProperty -Path 'HKCU:\\Software\\Classes\\Starward' -Name '(Default)' -Value 'URL:Starward Protocol'",
+    "Set-ItemProperty -Path 'HKCU:\\Software\\Classes\\Starward' -Name 'URL Protocol' -Value ''",
+    "New-Item -Path 'HKCU:\\Software\\Classes\\Starward\\DefaultIcon' -Force | Out-Null",
+    "Set-ItemProperty -Path 'HKCU:\\Software\\Classes\\Starward\\DefaultIcon' -Name '(Default)' -Value \"$exe,1\"",
+    "Set-ItemProperty -Path 'HKCU:\\Software\\Classes\\Starward\\Shell\\Open\\Command' -Name '(Default)' -Value \"`\"$exe`\" `\"%1`\"\""
+  ],
+  "pre_uninstall": [
+    "Remove-Item -Path 'HKCU:\\Software\\Classes\\Starward' -Recurse -Force -ErrorAction SilentlyContinue"
+  ],
+  "notes": [
+    "Data, Cache, and config.ini are persisted automatically in Scoop's persist directory.",
+    "Built-in self-update is disabled automatically under Scoop; update via 'scoop update starward-multi'."
+  ]
+}

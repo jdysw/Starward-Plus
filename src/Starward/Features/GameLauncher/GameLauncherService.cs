@@ -10,6 +10,7 @@ using Starward.GameInstall;
 using Starward.GameInstall.HotUpdate;
 using Starward.GameInstall.Model;
 using Starward.Helpers;
+using Starward.Platforms;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -37,13 +38,16 @@ internal partial class GameLauncherService
 
     private readonly GenshinHotUpdateService _genshinHotUpdateService;
 
+    private readonly PlatformRegistry _platformRegistry;
+
 
     public GameLauncherService(ILogger<GameLauncherService> logger,
                                HoYoPlayService hoYoPlayService,
                                PassportService passportService,
                                GameConfigService gameConfigService,
                                PlayTimeRecordService playTimeRecorderService,
-                               GenshinHotUpdateService genshinHotUpdateService)
+                               GenshinHotUpdateService genshinHotUpdateService,
+                               PlatformRegistry platformRegistry)
     {
         _logger = logger;
         _hoYoPlayService = hoYoPlayService;
@@ -51,6 +55,7 @@ internal partial class GameLauncherService
         _passportService = passportService;
         _playTimeRecorderService = playTimeRecorderService;
         _genshinHotUpdateService = genshinHotUpdateService;
+        _platformRegistry = platformRegistry;
     }
 
 
@@ -201,6 +206,11 @@ internal partial class GameLauncherService
         {
             return null;
         }
+        var (handled, platformVersion) = await _platformRegistry.TryGetLocalVersionAsync(gameId, installPath, cancellation);
+        if (handled)
+        {
+            return platformVersion;
+        }
         return (await GameConfigService.GetGameConfigIniAsync(installPath, cancellation))?.GameVersion;
     }
 
@@ -212,6 +222,11 @@ internal partial class GameLauncherService
     /// <returns></returns>
     public async Task<(Version? Latest, Version? Predownload)> GetLatestGameVersionAsync(GameId gameId, CancellationToken cancellation)
     {
+        var (handled, platformLatest, platformPre) = await _platformRegistry.TryGetLatestVersionAsync(gameId, cancellation);
+        if (handled)
+        {
+            return (platformLatest, platformPre);
+        }
         LauncherConfig? launcher = _hoYoPlayService.GetLauncherConfig(gameId);
         GameConfig? config = await _hoYoPlayService.GetGameConfigAsync(gameId, cancellation);
         if (config is null)
@@ -255,6 +270,12 @@ internal partial class GameLauncherService
         if (string.IsNullOrWhiteSpace(installPath))
         {
             return false;
+        }
+        if (_platformRegistry.IsThirdPartyGame(gameId))
+        {
+            (_, Version? preVer) = await GetLatestGameVersionAsync(gameId, cancellation);
+            Version? finishedPre = Starward.Platforms.Install.PlatformInstallRunner.ReadPredownloadVersionMarker(installPath);
+            return preVer is not null && finishedPre is not null && finishedPre >= preVer;
         }
         var config = await GameConfigService.GetGameConfigIniAsync(installPath, cancellation);
         if (config is null)
@@ -353,6 +374,10 @@ internal partial class GameLauncherService
             var config = await _hoYoPlayService.GetGameConfigAsync(gameId, cancellation);
             name = config?.ExeFileName;
         }
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            name = await _platformRegistry.TryGetGameExeNameAsync(gameId, cancellation);
+        }
         return name ?? throw new ArgumentOutOfRangeException($"Unknown game ({gameId.Id}, {gameId.GameBiz}).");
     }
 
@@ -389,6 +414,11 @@ internal partial class GameLauncherService
         installPath ??= GetGameInstallPath(gameId);
         if (!string.IsNullOrWhiteSpace(installPath))
         {
+            var (handled, resolvedExe) = await _platformRegistry.TryResolveLaunchExePathAsync(gameId, installPath, cancellation);
+            if (handled)
+            {
+                return !string.IsNullOrWhiteSpace(resolvedExe) && File.Exists(resolvedExe);
+            }
             var exe = Path.Join(installPath, await GetGameExeNameAsync(gameId, cancellation));
             return File.Exists(exe);
         }
@@ -405,7 +435,40 @@ internal partial class GameLauncherService
     {
         int currentSessionId = Process.GetCurrentProcess().SessionId;
         var name = (await GetGameExeNameAsync(gameId, cancellation)).Replace(".exe", "");
-        return Process.GetProcessesByName(name).Where(x => x.SessionId == currentSessionId && !IsProcessPending(x)).FirstOrDefault();
+        var proc = Process.GetProcessesByName(name).Where(x => x.SessionId == currentSessionId && !IsProcessPending(x)).FirstOrDefault();
+        if (proc is not null)
+        {
+            return proc;
+        }
+        if (_platformRegistry.IsThirdPartyGame(gameId))
+        {
+            var folder = GetGameInstallPath(gameId);
+            if (!string.IsNullOrWhiteSpace(folder))
+            {
+                var (handled, resolvedExe) = await _platformRegistry.TryResolveLaunchExePathAsync(gameId, folder, cancellation);
+                if (handled && !string.IsNullOrWhiteSpace(resolvedExe))
+                {
+                    string altName = Path.GetFileNameWithoutExtension(resolvedExe);
+                    if (!string.Equals(altName, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        proc = Process.GetProcessesByName(altName).Where(x => x.SessionId == currentSessionId && !IsProcessPending(x)).FirstOrDefault();
+                        if (proc is not null)
+                        {
+                            return proc;
+                        }
+                    }
+                }
+            }
+            foreach (string fallbackName in _platformRegistry.GetFallbackProcessNames(gameId))
+            {
+                proc = Process.GetProcessesByName(fallbackName).Where(x => x.SessionId == currentSessionId && !IsProcessPending(x)).FirstOrDefault();
+                if (proc is not null)
+                {
+                    return proc;
+                }
+            }
+        }
+        return null;
     }
 
 
@@ -480,6 +543,19 @@ internal partial class GameLauncherService
             }
             if (string.IsNullOrWhiteSpace(exe))
             {
+                var folder = !string.IsNullOrWhiteSpace(installPath) ? installPath : GetGameInstallPath(gameId);
+                if (!string.IsNullOrWhiteSpace(folder))
+                {
+                    var (handled, resolvedExe) = await _platformRegistry.TryResolveLaunchExePathAsync(gameId, folder, cancellation);
+                    if (handled && !string.IsNullOrWhiteSpace(resolvedExe) && File.Exists(resolvedExe))
+                    {
+                        exe = resolvedExe;
+                        verb = "";
+                    }
+                }
+            }
+            if (string.IsNullOrWhiteSpace(exe))
+            {
                 var folder = GetGameInstallPath(gameId);
                 var name = await GetGameExeNameAsync(gameId, cancellation);
                 exe = Path.Join(folder, name);
@@ -493,10 +569,19 @@ internal partial class GameLauncherService
 
             CancellationToken token = CancellationTokenSource.CreateLinkedTokenSource(cancellation, new CancellationTokenSource(3000).Token).Token;
             var sb = new StringBuilder();
+            string? platformArgs = await _platformRegistry.TryResolveLaunchArgumentsAsync(gameId, token);
+            if (!string.IsNullOrWhiteSpace(platformArgs))
+            {
+                sb.Append(platformArgs.Trim());
+                sb.Append(' ');
+            }
             sb.Append(AppConfig.GetStartArgument(gameId)?.Trim());
-            await AppendDX12Async(sb, gameId, token);
-            await AppendLoginAuthTicketAsync(sb, gameId, token);
-            SetGenshinEnableHDR(gameId);
+            if (!_platformRegistry.IsThirdPartyGame(gameId))
+            {
+                await AppendDX12Async(sb, gameId, token);
+                await AppendLoginAuthTicketAsync(sb, gameId, token);
+                SetGenshinEnableHDR(gameId);
+            }
             string arg = sb.ToString();
 
             if (!thirdPartyTool && AppConfig.StartGameWithCMD)

@@ -75,6 +75,11 @@ internal class UpdateService
 
     public async Task<ReleaseInfoDetail?> CheckUpdateAsync(bool disableIgnore = false)
     {
+        if (AppConfig.IsScoopManaged)
+        {
+            _logger.LogInformation("Managed by Scoop; skipping built-in self-update check.");
+            return null;
+        }
         _ = NuGetVersion.TryParse(AppConfig.AppVersion, out var currentVersion);
         _ = NuGetVersion.TryParse(AppConfig.IgnoreVersion, out var ignoreVersion);
 #if DEBUG

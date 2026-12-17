@@ -11,10 +11,13 @@ using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Shapes;
 using Starward.Core.HoYoPlay;
 using Starward.Features.GameLauncher;
+using Starward.Features.Platforms;
 using Starward.Features.Setting;
 using Starward.Features.ViewHost;
 using Starward.GameInstall;
 using Starward.GameInstall.Service;
+using Starward.Platforms;
+using Starward.Platforms.Custom;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -149,6 +152,47 @@ public sealed partial class LauncherConfigView : UserControl
         catch { }
     }
 
+
+
+    [RelayCommand]
+    private async Task AddCustomGameAsync()
+    {
+        try
+        {
+            var dialog = new AddCustomGameDialog
+            {
+                XamlRoot = this.XamlRoot,
+            };
+            var result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary && dialog.CreatedRecord is CustomGameRecord record)
+            {
+                var store = AppConfig.GetService<ICustomGameStore>();
+                store.Upsert(record);
+                UnifiedMultiPlatformClient.InvalidateCache();
+
+                var gameId = new GameId(record.Id, PlatformIds.BizCustomLocal);
+                var launcherModel = LauncherConfigModel.FromId(PlatformIds.LauncherMultiPlatform);
+                if (launcherModel is not null)
+                {
+                    await _hoYoPlayService.UpdateLauncherClientMapAsync([launcherModel.ToLauncherConfig()]);
+                    string relativePath = GameLauncherService.GetRelativePathIfInRemovableStorage(record.InstallDirectory, out bool removable);
+                    GameEntryService.SetInstallPath(gameId, launcherModel.Id, relativePath, removable);
+                    WeakReferenceMessenger.Default.Send(new PinGameIconMessage(gameId, launcherModel, true));
+                    await UpdateInstalledGamesAsync();
+                    if (_selectedLauncherConfig?.Id == PlatformIds.LauncherMultiPlatform)
+                    {
+                        var list = await _hoYoPlayService.GetGameInfosAsync(launcherModel.ToLauncherConfig());
+                        var pinnedEntries = GameEntryService.GetPinnedEntries().Select(x => x.GameId).ToHashSet();
+                        GameInfos = new(list.Select(x => new GameInfoModel(x) { IsPinned = pinnedEntries.Contains(x.Id) }));
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Add custom local game");
+        }
+    }
 
 
     [RelayCommand]

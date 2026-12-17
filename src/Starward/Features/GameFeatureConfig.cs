@@ -69,7 +69,7 @@ internal partial class GameFeatureConfig
 
     private static readonly GameFeatureConfig Default = new()
     {
-        SupportedPages = [nameof(GameLauncherPage)]
+        SupportedPages = [nameof(GameLauncherPage), nameof(ScreenshotPage)]
     };
 
 

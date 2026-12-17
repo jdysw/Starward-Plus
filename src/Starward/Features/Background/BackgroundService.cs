@@ -94,6 +94,11 @@ public class BackgroundService
         {
             return path;
         }
+        path = Path.Combine(AppContext.BaseDirectory, "Assets", "Image", name);
+        if (File.Exists(path))
+        {
+            return path;
+        }
         return null;
     }
 
@@ -109,12 +114,13 @@ public class BackgroundService
     {
         GameBackgroundInfo? backgroundInfo = await _hoYoPlayService.GetGameBackgroundInfoAsync(gameId, cancellationToken);
         List<GameBackground> backgrounds = backgroundInfo?.Backgrounds?.ToList() ?? [];
-        if (await _hoYoPlayService.GetGameInfoAsync(gameId, cancellationToken) is GameInfo gameInfo)
+        if (await _hoYoPlayService.GetGameInfoAsync(gameId, cancellationToken) is GameInfo gameInfo
+            && !string.IsNullOrWhiteSpace(gameInfo.Display?.Background?.Url))
         {
             backgrounds.Add(new GameBackground
             {
-                Id = gameInfo.Id,
-                Background = new GameImage { Url = gameInfo.Display.Background?.Url! },
+                Id = gameInfo.Id.Replace("_", ""),
+                Background = new GameImage { Url = gameInfo.Display.Background.Url },
                 Icon = new(),
                 Video = new(),
                 Theme = new(),
@@ -177,6 +183,18 @@ public class BackgroundService
 
     public async Task<string> GetBackgroundFileAsync(string url, CancellationToken cancellationToken = default)
     {
+        if (url.StartsWith("ms-appx:///", StringComparison.OrdinalIgnoreCase))
+        {
+            string localAsset = Path.Combine(AppContext.BaseDirectory, url["ms-appx:///".Length..].Replace('/', Path.DirectorySeparatorChar));
+            if (File.Exists(localAsset))
+            {
+                return localAsset;
+            }
+        }
+        else if (File.Exists(url))
+        {
+            return url;
+        }
         string file = Path.Combine(AppConfig.CacheFolder, "bg", Path.GetFileName(url));
         if (!File.Exists(file))
         {

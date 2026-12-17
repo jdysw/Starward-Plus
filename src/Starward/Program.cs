@@ -1,5 +1,6 @@
 ﻿global using Starward.Language;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using Microsoft.Windows.AppLifecycle;
 using Starward.Core;
 using Starward.Core.HoYoPlay;
@@ -74,13 +75,22 @@ public static class Program
 
         if (firstArg is "startgame")
         {
-            GameBiz biz = (GameBiz)config.GetValue<string>("biz");
-            GameId? gameId = GameId.FromGameBiz(biz);
-            if (gameId is not null)
+            try
             {
-                await AppConfig.GetService<GameLauncherService>().StartGameAsync(gameId);
+                string? bizOrId = config.GetValue<string>("biz") ?? config.GetValue<string>("game") ?? (args.Length > 1 && !args[1].StartsWith('-') ? args[1] : null);
+                string? installPath = config.GetValue<string>("install_path") ?? config.GetValue<string>("install-path");
+                GameId? gameId = UrlProtocolService.ResolveGameId(bizOrId);
+                if (gameId is not null)
+                {
+                    var process = await AppConfig.GetService<GameLauncherService>().StartGameAsync(gameId, installPath);
+                    Environment.Exit(process is not null ? 0 : 1);
+                }
             }
-            Environment.Exit(0);
+            catch (Exception ex)
+            {
+                AppConfig.GetLogger<GameLauncherService>().LogError(ex, "CLI startgame failed");
+            }
+            Environment.Exit(1);
         }
 
         if (firstArg.StartsWith("starward://"))

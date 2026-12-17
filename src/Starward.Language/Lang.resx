@@ -1831,10 +1831,10 @@ Do you accept the risk and continue to use it?</value>
     <value>The pre-install files of Starward and HoYoPlay (miHoYo Launcher) are incompatible and cannot recognize each other.</value>
   </data>
   <data name="WelcomeView_DearPlayerWelcomeToStarward" xml:space="preserve">
-    <value>Dear Player, welcome to Starward!</value>
+    <value>Dear Player, welcome to Starward+!</value>
   </data>
   <data name="WelcomeView_WelcomeToStarwardDescription" xml:space="preserve">
-    <value>This is a launcher designed specifically for HoYoverse games, helping you easily manage your games and enjoy a better experience.</value>
+    <value>An open-source multi-platform PC game launcher extended from Starward, supporting HoYoverse games, popular third-party titles, and custom local games.</value>
   </data>
   <data name="WelcomeView_SelectUserDataFolderDescription" xml:space="preserve">
     <value>All your personal data will be stored in the folder below. It is important, and you can also click the button below to select a different folder.</value>
@@ -1855,7 +1855,7 @@ Do you accept the risk and continue to use it?</value>
     <value>Installed</value>
   </data>
   <data name="WelcomeView_StarwardStart" xml:space="preserve">
-    <value>Starward, Start!</value>
+    <value>Starward+, Start!</value>
   </data>
   <data name="GameSelector_ClickToSelectOrSwitchGame" xml:space="preserve">
     <value>Click to select or switch game.</value>
@@ -2151,7 +2151,7 @@ After retrieving the data, you can save it to the database in any language or ex
     <value>High Dynamic Range</value>
   </data>
   <data name="WelcomeView_IfStarwardTakesALongTimeToStartItIsRecommendedToDisableSmartAppControlInWindowsSecurity" xml:space="preserve">
-    <value>If Starward takes a long time to start, it is recommended to disable Smart App Control in Windows Security.</value>
+    <value>If Starward+ takes a long time to start, it is recommended to disable Smart App Control in Windows Security.</value>
   </data>
   <data name="WelcomeView_OpenWindowsSecurity" xml:space="preserve">
     <value>Open Windows Security</value>

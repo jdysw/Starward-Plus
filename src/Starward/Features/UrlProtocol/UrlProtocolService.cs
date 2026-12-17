@@ -4,6 +4,7 @@ using Starward.Core;
 using Starward.Core.HoYoPlay;
 using Starward.Features.GameLauncher;
 using Starward.Features.PlayTime;
+using Starward.Platforms;
 using System;
 using System.IO;
 using System.Threading.Tasks;
@@ -23,7 +24,14 @@ internal class UrlProtocolService
         string exe;
         if (AppConfig.IsPortable)
         {
-            exe = AppConfig.StarwardPortableLauncherExecutePath ?? Path.Join(Path.GetDirectoryName(AppContext.BaseDirectory.TrimEnd('\\', '/')), "Starward.exe");
+            if (AppConfig.IsScoopManaged || string.IsNullOrWhiteSpace(AppConfig.StarwardPortableLauncherExecutePath))
+            {
+                exe = AppConfig.StarwardExecutePath;
+            }
+            else
+            {
+                exe = AppConfig.StarwardPortableLauncherExecutePath;
+            }
         }
         else
         {
@@ -67,18 +75,36 @@ internal class UrlProtocolService
 
 
 
+    public static GameId? ResolveGameId(string? bizOrId)
+    {
+        if (string.IsNullOrWhiteSpace(bizOrId))
+        {
+            return null;
+        }
+        string key = bizOrId.Trim();
+        if (GameBiz.TryParse(key, out GameBiz biz) && GameId.FromGameBiz(biz) is GameId nativeId)
+        {
+            return nativeId;
+        }
+        return AppConfig.GetService<PlatformRegistry>().TryResolveGameId(key);
+    }
+
     public static async Task<bool> HandleUrlProtocolAsync(string url)
     {
         var log = AppConfig.GetLogger<UrlProtocolService>();
+        bool silent = false;
         try
         {
             if (Uri.TryCreate(url, UriKind.RelativeOrAbsolute, out Uri? uri))
             {
+                var kvs = HttpUtility.ParseQueryString(uri.Query);
+                silent = string.Equals(kvs["silent"], "1", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(kvs["silent"], "true", StringComparison.OrdinalIgnoreCase);
+
                 if (uri.Host is "startgame")
                 {
-                    if (GameBiz.TryParse(uri.AbsolutePath.Trim('/'), out GameBiz biz) && GameId.FromGameBiz(biz) is GameId gameId)
+                    if (ResolveGameId(uri.AbsolutePath.Trim('/')) is GameId gameId)
                     {
-                        var kvs = HttpUtility.ParseQueryString(uri.Query);
                         string? installPath = kvs["install_path"];
                         await AppConfig.GetService<GameLauncherService>().StartGameAsync(gameId, installPath);
                     }
@@ -90,9 +116,8 @@ internal class UrlProtocolService
                 }
                 if (uri.Host is "playtime")
                 {
-                    if (GameBiz.TryParse(uri.AbsolutePath.Trim('/'), out GameBiz biz) && GameId.FromGameBiz(biz) is GameId gameId)
+                    if (ResolveGameId(uri.AbsolutePath.Trim('/')) is GameId gameId)
                     {
-                        var kvs = HttpUtility.ParseQueryString(uri.Query);
                         if (int.TryParse(kvs["pid"], out int pid))
                         {
                             await AppConfig.GetService<PlayTimeRecordService>().StartProcessToLogAsync(gameId, pid);
@@ -113,7 +138,10 @@ internal class UrlProtocolService
         catch (Exception ex)
         {
             log.LogError(ex, "Handle url protocol");
-            User32.MessageBox(HWND.NULL, ex.Message, "Starward");
+            if (!silent)
+            {
+                User32.MessageBox(HWND.NULL, ex.Message, "Starward");
+            }
             return true;
         }
         return false;

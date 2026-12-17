@@ -1,6 +1,7 @@
 ﻿using CommunityToolkit.Mvvm.ComponentModel;
 using Starward.Core;
 using Starward.Core.HoYoPlay;
+using Starward.Platforms;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -103,13 +104,12 @@ public partial class LauncherConfigModel : ObservableObject
 
     public static List<LauncherConfigModel> GetAll()
     {
-        _all = [.. GetDefault(), BiliGI, BiliHSR, BiliZZZ, .. LoadExtra()];
+        List<LauncherConfigModel> thirdParty = GetThirdPartyLaunchers();
+        _all = [.. GetDefaultMiHoYo(), BiliGI, BiliHSR, BiliZZZ, .. thirdParty, .. LoadExtra()];
         return _all;
     }
 
-
-
-    public static List<LauncherConfigModel> GetDefault()
+    private static List<LauncherConfigModel> GetDefaultMiHoYo()
     {
         if (CultureInfo.CurrentUICulture.Name is "zh-CN")
         {
@@ -119,6 +119,27 @@ public partial class LauncherConfigModel : ObservableObject
         {
             return [HoYoverse, miHoYo];
         }
+    }
+
+    private static List<LauncherConfigModel> GetThirdPartyLaunchers()
+    {
+        try
+        {
+            var registry = AppConfig.GetService<PlatformRegistry>();
+            var unified = registry.GetUnifiedLauncher();
+            return [new LauncherConfigModel(unified.LauncherId, 1, 0, unified.Region, unified.DisplayName, unified.IconUri, unified.SmallIconUri, false, false)];
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    public static List<LauncherConfigModel> GetDefault()
+    {
+        List<LauncherConfigModel> list = GetDefaultMiHoYo();
+        list.AddRange(GetThirdPartyLaunchers());
+        return list;
     }
 
 

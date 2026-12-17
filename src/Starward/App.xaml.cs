@@ -5,6 +5,7 @@ using Microsoft.Windows.AppLifecycle;
 using Starward.Features.Database;
 using Starward.Features.GamepadControl;
 using Starward.Features.Passport;
+using Starward.Features.UrlProtocol;
 using Starward.Features.ViewHost;
 using Starward.Features.Widget;
 using System;
@@ -100,6 +101,7 @@ public partial class App : Application
         }
         instance = AppInstance.GetCurrent();
         instance.Activated += AppInstance_Activated;
+        try { UrlProtocolService.RegisterProtocol(); } catch { }
 
         if (Environment.GetCommandLineArgs().Contains("--hide"))
         {

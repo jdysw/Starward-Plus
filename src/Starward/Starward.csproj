@@ -71,6 +71,7 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\Starward.Core\Starward.Core.csproj" />
+		<ProjectReference Include="..\Starward.Platforms\Starward.Platforms.csproj" />
 		<ProjectReference Include="..\Starward.GameInstall\Starward.GameInstall.csproj" />
 		<ProjectReference Include="..\Starward.Language\Starward.Language.csproj" />
 		<ProjectReference Include="..\Starward.Setup.Core\Starward.Setup.Core.csproj" />

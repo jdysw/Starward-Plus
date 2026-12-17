@@ -518,6 +518,7 @@
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <Image Width="28"
                    Height="28"
@@ -582,6 +583,21 @@
                 <FontIcon FontSize="16"
                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                           Glyph="&#xE712;"
+                          IsTextScaleFactorEnabled="False" />
+            </Button>
+
+            <!--  添加自定义本地游戏  -->
+            <Button x:Name="Button_AddCustomGame"
+                    Grid.Column="4"
+                    Margin="12,0,0,12"
+                    Padding="8"
+                    VerticalAlignment="Center"
+                    BorderThickness="0"
+                    Command="{x:Bind AddCustomGameCommand}"
+                    ToolTipService.ToolTip="添加自定义本地游戏">
+                <FontIcon FontSize="16"
+                          Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                          Glyph="&#xE710;"
                           IsTextScaleFactorEnabled="False" />
             </Button>
 
