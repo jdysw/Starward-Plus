@@ -39,7 +39,7 @@ Starward+ 采用 `<上游版本>.<修订号>` 四段式版本号（例如 `0.19.
 ## 致谢
 
 - 上游原项目：[Scighost/Starward](https://github.com/Scighost/Starward)（MIT）
-- 多平台协议参考（均采用 MIT 许可证）：[CaiBai-Fish/Starward](https://github.com/CaiBai-Fish/Starward)、[NagiYume/Starward](https://github.com/NagiYume/Starward)、[PaperKito/Arietta](https://github.com/PaperKito/Arietta)、[Sparkle0v0Hxl/HuaXiaoLing-Launcher](https://github.com/Sparkle0v0Hxl/HuaXiaoLing-Launcher)
+- 多平台协议参考（均采用 MIT 许可证）：[CaiBai-Fish/Starward](https://github.com/CaiBai-Fish/Starward)、[NagiYume/Starward](https://github.com/NagiYume/Starward)、[PaperKito/Arietta](https://github.com/PaperKito/Arietta)、[Sparkle0v0Hxl/HuaXiaoLing-Launcher](https://github.com/Sparkle0v0Hxl/HuaXiaoLing-Launcher)、[Tobiichi-Origuchi/nte_patcher](https://github.com/Tobiichi-Origuchi/nte_patcher)
 
 ## 说明
 

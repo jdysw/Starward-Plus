@@ -2,7 +2,9 @@ using Microsoft.Extensions.Logging;
 using Starward.Core;
 using Starward.Core.HoYoPlay;
 using Starward.Platforms.Install;
+using System.IO.Compression;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
@@ -11,34 +13,50 @@ namespace Starward.Platforms.Neverness;
 
 /// <summary>
 /// Neverness to Everness (异环 / Hotta Studio / Perfect World) platform provider.
-/// Implements official launcher-side resource download, update, and MD5 verification/repair
-/// via Version.ini -> AllFiles.xml -> per-file single-entry .zip archives, plus official website notices.
-/// Protocol reference: Sparkle0v0Hxl/HuaXiaoLing-Launcher (MIT License).
+/// Implements full official PatcherSDK game-client download, update, MD5 verification/repair,
+/// and pre-download via config.xml -> ResList.bin.zip (PatcherXML0 AES-128-CBC + Zlib) -> CDN /Res/{shard}/{md5}.{size}.
+/// Protocol references: Tobiichi-Origuchi/nte_patcher (MIT) &amp; Sparkle0v0Hxl/HuaXiaoLing-Launcher (MIT).
 /// </summary>
 public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
 {
+    private const string ClientResPrimaryBase = "https://yhcdn1.wmupd.com/clientRes/PC_160_FHD";
+    private const string ClientResBackupBase = "https://yhcdn2.wmupd.com/clientRes/PC_160_FHD";
+    private const string ClientVersionConfigPrimaryUrl = ClientResPrimaryBase + "/Version/Windows/config.xml";
+    private const string ClientVersionConfigBackupUrl = ClientResBackupBase + "/Version/Windows/config.xml";
+    private const string PatcherXmlMagic = "PatcherXML0";
+    private const string PatcherAesKey = "1289@Patcher0000";
+    private const string PatcherAesIv = "PatcherSDK000000";
     private const string DefaultVersionIniUrl = "https://yhcdn1.wmupd.com/hd/publish_ob/launcher/Version.ini";
     private const string OfficialWebsiteUrl = "https://yh.wanmei.com/";
-    private const string ExeFileName = "NTELauncher.exe";
+    private const string ExeFileName = "HTGame.exe";
     private const string InstallDirName = "NevernessToEverness";
-    private const string ScreenshotRelDir = "Saved\\Screenshots";
+    private const string ScreenshotRelDir = "Client\\WindowsNoEditor\\HT\\Saved\\Screenshots";
 
-    private static readonly string[] AlternateExeRelPaths =
+    // Prefer launching the UE game binary directly (skipping NTELauncher); fall back to NTELauncher only if client is absent.
+    private static readonly string[] PreferredExeRelPaths =
     [
-        "NTELauncher\\NTELauncher.exe",
+        "Client\\WindowsNoEditor\\HT\\Binaries\\Win64\\HTGame.exe",
+        "WindowsNoEditor\\HT\\Binaries\\Win64\\HTGame.exe",
+        "HT\\Binaries\\Win64\\HTGame.exe",
+        "HTGame.exe",
+        "Client\\WindowsNoEditor\\HT\\Binaries\\Win64\\HT-Win64-Shipping.exe",
         "HT\\Binaries\\Win64\\HT-Win64-Shipping.exe",
-        "NTE.exe",
         "Client\\Binaries\\Win64\\NTE-Win64-Shipping.exe",
+        "NTE.exe",
+        "NTELauncher.exe",
+        "NTELauncher\\NTELauncher.exe",
     ];
 
     private readonly HttpClient _httpClient;
     private readonly ILogger<NevernessPlatformProvider> _logger;
     private (string Version, string FileListUrl)? _cachedVersion;
     private DateTimeOffset _cachedVersionAt;
+    private (Version? Latest, Version? Predownload)? _cachedClientVersion;
+    private DateTimeOffset _cachedClientVersionAt;
 
     public string ProviderId => "neverness";
 
-    public IReadOnlyList<string> GetFallbackProcessNames(GameId gameId) => ["HT-Win64-Shipping", "NTE-Win64-Shipping"];
+    public IReadOnlyList<string> GetFallbackProcessNames(GameId gameId) => ["HTGame", "HT-Win64-Shipping", "NTE-Win64-Shipping"];
 
     public PlatformCapabilities Capabilities =>
         PlatformCapabilities.Launch
@@ -53,7 +71,7 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
             PlatformIds.LauncherNevernessCN,
             "异环",
             ServerRegion.miHoYo,
-            "ms-appx:///Assets/Image/card_neverness.jpg",
+            "ms-appx:///Assets/Image/icon_neverness.png",
             "ms-appx:///Assets/Image/Transparent.png",
             PlatformCapabilities.Launch
             | PlatformCapabilities.PlayTime
@@ -89,7 +107,30 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
             return Task.FromResult<Version?>(markerVer);
         }
 
-        // Read NTELauncher/Config/Config.ini (UTF-16LE or UTF-8)
+        // 1. Prefer real game client version from PatcherSDK/config.xml (<ResVersion>)
+        string[] patcherConfigs =
+        [
+            Path.Combine(installPath, "NTELauncher", "UserData", "Patcher", "PatcherSDK", "config.xml"),
+            Path.Combine(installPath, "NTELauncher", "UserData", "Patcher", "hd", "PatcherSDK", "config.xml"),
+        ];
+        foreach (string patcherXml in patcherConfigs)
+        {
+            if (File.Exists(patcherXml))
+            {
+                try
+                {
+                    var doc = XDocument.Load(patcherXml);
+                    string? resVer = doc.Root?.Element("ResVersion")?.Value?.Trim();
+                    if (BasePlatformClient.TryParseLooseVersion(resVer, out var parsed) && parsed is not null && parsed > new Version(0, 0))
+                    {
+                        return Task.FromResult<Version?>(parsed);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        // 2. Fallback to NTELauncher/Config/Config.ini (UTF-16LE or UTF-8)
         string configIni = Path.Combine(installPath, "NTELauncher", "Config", "Config.ini");
         if (File.Exists(configIni))
         {
@@ -110,6 +151,24 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
 
     public async Task<(Version? Latest, Version? Predownload)> GetLatestVersionAsync(GameId gameId, CancellationToken cancellationToken = default)
     {
+        if (_cachedClientVersion is not null && DateTimeOffset.UtcNow - _cachedClientVersionAt < TimeSpan.FromMinutes(10))
+        {
+            return _cachedClientVersion.Value;
+        }
+        try
+        {
+            var clientVer = await FetchClientVersionAsync(cancellationToken).ConfigureAwait(false);
+            if (clientVer.Latest is not null)
+            {
+                _cachedClientVersion = clientVer;
+                _cachedClientVersionAt = DateTimeOffset.UtcNow;
+                return clientVer;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Neverness client config.xml version check failed, falling back to launcher Version.ini");
+        }
         try
         {
             var info = await FetchVersionInfoCachedAsync(cancellationToken).ConfigureAwait(false);
@@ -125,67 +184,209 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
         return (null, null);
     }
 
+    private async Task<(Version? Latest, Version? Predownload)> FetchClientVersionAsync(CancellationToken cancellationToken)
+    {
+        foreach (string url in new[] { ClientVersionConfigPrimaryUrl, ClientVersionConfigBackupUrl })
+        {
+            try
+            {
+                string xmlText = await _httpClient.GetStringAsync(url, cancellationToken).ConfigureAwait(false);
+                var doc = XDocument.Parse(xmlText);
+                string? resVerStr = doc.Root?.Element("ResVersion")?.Value?.Trim();
+                string? preVerStr = doc.Root?.Element("UpdateResVersion")?.Value?.Trim();
+                if (BasePlatformClient.TryParseLooseVersion(resVerStr, out var latest) && latest is not null && latest > new Version(0, 0))
+                {
+                    Version? pre = null;
+                    if (BasePlatformClient.TryParseLooseVersion(preVerStr, out var preParsed) && preParsed is not null && preParsed > latest)
+                    {
+                        pre = preParsed;
+                    }
+                    return (latest, pre);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+            }
+        }
+        return (null, null);
+    }
+
     public async Task<PlatformInstallPlan?> BuildInstallPlanAsync(GameId gameId, string? localVersion = null, CancellationToken cancellationToken = default)
     {
         if (gameId != PlatformIds.NevernessCN)
         {
             return null;
         }
-
-        var info = await FetchVersionInfoAsync(DefaultVersionIniUrl, cancellationToken).ConfigureAwait(false);
-        string xmlText = await _httpClient.GetStringAsync(info.FileListUrl, cancellationToken).ConfigureAwait(false);
-        string zipBase = info.FileListUrl[..(info.FileListUrl.LastIndexOf('/') + 1)];
-
-        var doc = XDocument.Parse(xmlText);
-        var items = new List<PlatformDownloadItem>();
-
-        foreach (var el in doc.Descendants("File"))
-        {
-            string? relPath = el.Attribute("Path")?.Value?.Trim();
-            if (string.IsNullOrWhiteSpace(relPath))
-            {
-                continue;
-            }
-            string normalized = relPath.Replace('\\', '/').TrimStart('/');
-            if (normalized.Contains("..", StringComparison.Ordinal))
-            {
-                continue;
-            }
-            long.TryParse(el.Attribute("Size")?.Value, out long size);
-            string? checksum = el.Attribute("Checksum")?.Value?.Trim();
-            string? zipChecksum = el.Attribute("ZipChecksum")?.Value?.Trim();
-
-            string zipUrl = zipBase + string.Join("/", normalized.Split('/').Select(Uri.EscapeDataString)) + ".zip";
-            string destRelPath = "NTELauncher/" + normalized;
-
-            items.Add(new PlatformDownloadItem(
-                destRelPath,
-                zipUrl,
-                [],
-                size,
-                checksum,
-                IsArchive: false,
-                IsSingleEntryZip: true,
-                ZipMd5: zipChecksum));
-        }
-
-        if (items.Count == 0)
-        {
-            throw new InvalidDataException("异环官方启动器资源清单（AllFiles.xml）为空。");
-        }
-
-        return new PlatformInstallPlan(
-            gameId,
-            "异环（官方启动器侧资源）",
-            info.Version,
-            PlatformInstallMode.FileManifest,
-            items);
+        return await BuildClientPlanAsync(gameId, isPredownload: false, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<PlatformInstallPlan?> BuildPredownloadPlanAsync(GameId gameId, string? localVersion = null, CancellationToken cancellationToken = default)
     {
-        var plan = await BuildInstallPlanAsync(gameId, localVersion, cancellationToken).ConfigureAwait(false);
-        return plan is not null ? plan with { IsPredownload = true } : null;
+        if (gameId != PlatformIds.NevernessCN)
+        {
+            return null;
+        }
+        return await BuildClientPlanAsync(gameId, isPredownload: true, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<PlatformInstallPlan?> BuildClientPlanAsync(GameId gameId, bool isPredownload, CancellationToken cancellationToken)
+    {
+        var cfg = await FetchClientConfigXmlAsync(cancellationToken).ConfigureAwait(false);
+        string? targetVersion = isPredownload ? cfg.PredownloadVersion : cfg.ResVersion;
+        if (string.IsNullOrWhiteSpace(targetVersion))
+        {
+            return null;
+        }
+
+        byte[] zipBytes = await DownloadBytesWithFailoverAsync(
+            $"{ClientResPrimaryBase}/Version/Windows/version/{targetVersion}/ResList.bin.zip",
+            $"{ClientResBackupBase}/Version/Windows/version/{targetVersion}/ResList.bin.zip",
+            cancellationToken).ConfigureAwait(false);
+
+        byte[] binBytes;
+        using (var msZip = new MemoryStream(zipBytes))
+        using (var archive = new ZipArchive(msZip, ZipArchiveMode.Read))
+        {
+            var entry = archive.Entries.FirstOrDefault(e => e.Name.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) || e.Name.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                ?? archive.Entries.FirstOrDefault(e => !string.IsNullOrEmpty(e.Name))
+                ?? throw new InvalidDataException("异环 ResList.bin.zip 压缩包为空。");
+            using var es = entry.Open();
+            using var msBin = new MemoryStream();
+            await es.CopyToAsync(msBin, cancellationToken).ConfigureAwait(false);
+            binBytes = msBin.ToArray();
+        }
+
+        byte[] xmlBytes = DecodePatcherXml0(binBytes);
+        if (!isPredownload && !string.IsNullOrWhiteSpace(cfg.ListHash))
+        {
+            string actualMd5 = Convert.ToHexStringLower(MD5.HashData(xmlBytes));
+            if (!string.Equals(actualMd5, cfg.ListHash, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"异环 ResList.xml 校验失败：期望 {cfg.ListHash}，实际 {actualMd5}");
+            }
+        }
+
+        var doc = XDocument.Parse(Encoding.UTF8.GetString(xmlBytes));
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var items = new List<PlatformDownloadItem>();
+
+        foreach (var el in doc.Descendants("Res"))
+        {
+            string? filename = el.Attribute("filename")?.Value?.Trim();
+            string? md5 = el.Attribute("md5")?.Value?.Trim().ToLowerInvariant();
+            string? sizeStr = el.Attribute("filesize")?.Value?.Trim();
+            if (string.IsNullOrWhiteSpace(filename) || string.IsNullOrWhiteSpace(md5) || !long.TryParse(sizeStr, out long size) || size < 0)
+            {
+                continue;
+            }
+            string normalized = filename.Replace('\\', '/').TrimStart('/');
+            if (normalized.Contains("..", StringComparison.Ordinal) || !seen.Add(normalized))
+            {
+                continue;
+            }
+            char shard = md5[0];
+            string primaryUrl = $"{ClientResPrimaryBase}/Res/{shard}/{md5}.{size}";
+            string backupUrl = $"{ClientResBackupBase}/Res/{shard}/{md5}.{size}";
+            items.Add(new PlatformDownloadItem(
+                normalized,
+                primaryUrl,
+                [backupUrl],
+                size,
+                md5,
+                IsArchive: false));
+        }
+
+        if (items.Count == 0)
+        {
+            throw new InvalidDataException("异环官方客户端资源清单（ResList.xml）为空。");
+        }
+
+        return new PlatformInstallPlan(
+            gameId,
+            "异环",
+            targetVersion,
+            PlatformInstallMode.FileManifest,
+            items,
+            IsPredownload: isPredownload);
+    }
+
+    private async Task<(string ResVersion, string? PredownloadVersion, string? ListHash)> FetchClientConfigXmlAsync(CancellationToken cancellationToken)
+    {
+        Exception? lastError = null;
+        foreach (string url in new[] { ClientVersionConfigPrimaryUrl, ClientVersionConfigBackupUrl })
+        {
+            try
+            {
+                string xmlText = await _httpClient.GetStringAsync(url, cancellationToken).ConfigureAwait(false);
+                var doc = XDocument.Parse(xmlText);
+                string? resVer = doc.Root?.Element("ResVersion")?.Value?.Trim();
+                string? preVer = doc.Root?.Element("UpdateResVersion")?.Value?.Trim();
+                string? listHash = doc.Root?.Element("Extra")?.Element("listHash")?.Value?.Trim();
+                if (BasePlatformClient.TryParseLooseVersion(resVer, out var latest) && latest is not null && latest > new Version(0, 0))
+                {
+                    string? validPre = null;
+                    if (BasePlatformClient.TryParseLooseVersion(preVer, out var preParsed) && preParsed is not null && preParsed > latest)
+                    {
+                        validPre = preVer;
+                    }
+                    return (resVer!, validPre, listHash);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+            }
+        }
+        throw new IOException("无法获取异环官方客户端版本配置（config.xml）。", lastError);
+    }
+
+    private async Task<byte[]> DownloadBytesWithFailoverAsync(string primaryUrl, string backupUrl, CancellationToken cancellationToken)
+    {
+        Exception? lastError = null;
+        foreach (string url in new[] { primaryUrl, backupUrl })
+        {
+            try
+            {
+                return await _httpClient.GetByteArrayAsync(url, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+            }
+        }
+        throw new IOException($"无法下载异环资源清单：{primaryUrl}", lastError);
+    }
+
+    private static byte[] DecodePatcherXml0(byte[] data)
+    {
+        if (data.Length <= 16 || !Encoding.ASCII.GetString(data, 0, PatcherXmlMagic.Length).Equals(PatcherXmlMagic, StringComparison.Ordinal))
+        {
+            return data;
+        }
+        using var aes = Aes.Create();
+        aes.Mode = CipherMode.CBC;
+        aes.Padding = PaddingMode.PKCS7;
+        aes.Key = Encoding.ASCII.GetBytes(PatcherAesKey);
+        aes.IV = Encoding.ASCII.GetBytes(PatcherAesIv);
+        using var decryptor = aes.CreateDecryptor();
+        byte[] compressed = decryptor.TransformFinalBlock(data, 16, data.Length - 16);
+        using var msIn = new MemoryStream(compressed);
+        using var zlib = new ZLibStream(msIn, CompressionMode.Decompress);
+        using var msOut = new MemoryStream();
+        zlib.CopyTo(msOut);
+        return msOut.ToArray();
     }
 
     public Task<string?> ResolveLaunchExePathAsync(GameId gameId, string installPath, CancellationToken cancellationToken = default)
@@ -199,14 +400,9 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
         {
             return null;
         }
-        string direct = Path.Combine(installPath, ExeFileName);
-        if (File.Exists(direct))
+        foreach (var rel in PreferredExeRelPaths)
         {
-            return direct;
-        }
-        foreach (var alt in AlternateExeRelPaths)
-        {
-            string candidate = Path.Combine(installPath, alt);
+            string candidate = Path.Combine(installPath, rel);
             if (File.Exists(candidate))
             {
                 return candidate;
@@ -293,13 +489,13 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
                         Title = "异环",
                         Subtitle = "异环",
                         Introduction = "异环",
-                        Icon = CreateImage("ms-appx:///Assets/Image/card_neverness.jpg"),
+                        Icon = CreateImage("ms-appx:///Assets/Image/icon_neverness.png"),
                         Background = CreateImage("ms-appx:///Assets/Image/bg_neverness.jpg"),
                         Logo = CreateImage("ms-appx:///Assets/Image/logo_neverness.png"),
                         TopLeftLogo = CreateImage("ms-appx:///Assets/Image/logo_neverness.png"),
                         Thumbnail = CreateImage("ms-appx:///Assets/Image/card_neverness.jpg"),
-                        Shortcut = CreateImage("ms-appx:///Assets/Image/card_neverness.jpg"),
-                        WpfIcon = CreateImage("ms-appx:///Assets/Image/card_neverness.jpg"),
+                        Shortcut = CreateImage("ms-appx:///Assets/Image/icon_neverness.png"),
+                        WpfIcon = CreateImage("ms-appx:///Assets/Image/icon_neverness.png"),
                     },
                 }
             ]);
@@ -320,7 +516,7 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
                             Type = GameBackground.BACKGROUND_TYPE_UNSPECIFIED,
                             Background = CreateImage("ms-appx:///Assets/Image/bg_neverness.jpg"),
                             Video = CreateImage(""),
-                            Icon = CreateImage("ms-appx:///Assets/Image/card_neverness.jpg"),
+                            Icon = CreateImage("ms-appx:///Assets/Image/icon_neverness.png"),
                             Theme = CreateImage(""),
                         }
                     ],

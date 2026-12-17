@@ -3,6 +3,7 @@ using Starward.Core;
 using Starward.Core.HoYoPlay;
 using Starward.Platforms.Install;
 using System.Globalization;
+using System.IO.Compression;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
@@ -18,24 +19,28 @@ namespace Starward.Platforms.SilverPalace;
 /// </summary>
 public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
 {
-    private const string LauncherVersion = "1.2.8.2351";
+    private const string LauncherVersion = "1.2.8.2416";
     private const string ServerPublicKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEQ8VBykKJbU402qE1GM6+3Z7D4P+PDhuzi9ibuJzpNXCtsThy+I4c5DQhzA9OkjWq3QU+4TFoXU3f4lluzsACPg==";
     private const string RequestSignatureKey = "dnMwVTlKbzFJejNUcEVmblRPUkhtN0Vo";
     private const string ManifestKey = "dnMwVTlKbzFJejNUcEVmblRPUkhtN0Vo";
     private const string ManifestIv = "MWFPUkZnNXRDMkFUNU1CTQ==";
     private const string Service = "launch-server";
     private const string ReleaseEndpoint = "https://launch-server-ob.leyuansu.com/api/v2/launch/getGameDataV7";
+    private const string TemplateEndpoint = "https://launch-server-ob.leyuansu.com/api/v2/template/getCurrentVersionV2";
 
     private const string ExeFileName = "SilverPalaceClient.exe";
     private const string ShippingExeRelPath = "SilverPalace\\Binaries\\Win64\\SilverPalaceClient-Win64-Shipping.exe";
     private const string InstallDirName = "Silver Palace";
     private const string ScreenshotRelDir = "SilverPalace\\Saved\\Screenshots";
-    private const string OfficialWebsiteUrl = "https://silverpalace.cn/";
+    private const string OfficialWebsiteUrl = "https://silverpalace.leyuansu.com/zh-cn";
 
     private readonly HttpClient _httpClient;
     private readonly ILogger<SilverPalacePlatformProvider> _logger;
     private SilverPalaceRelease? _cachedRelease;
     private DateTimeOffset _cachedReleaseAt;
+    private JsonDocument? _cachedTemplateManifest;
+    private DateTimeOffset _cachedTemplateAt;
+    private readonly SemaphoreSlim _templateLock = new(1, 1);
 
     public string ProviderId => "silverpalace";
 
@@ -76,7 +81,7 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
     public bool HandlesGame(GameId gameId) => gameId == PlatformIds.SilverPalaceCN;
 
     public IHoYoPlayClient CreateClient(LauncherConfig config, string language)
-        => new SilverPalaceHoYoPlayClient(config, language);
+        => new SilverPalaceHoYoPlayClient(this, config, language);
 
     public Task<Version?> GetLocalVersionAsync(GameId gameId, string installPath, CancellationToken cancellationToken = default)
     {
@@ -248,22 +253,14 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
         return release;
     }
 
-    private async Task<SilverPalaceRelease> GetReleaseAsync(CancellationToken cancellationToken)
+    private async Task<byte[]> PostEncryptedAsync(string endpoint, object payload, CancellationToken cancellationToken)
     {
         using var clientKey = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
         using var serverKey = ECDiffieHellman.Create();
         serverKey.ImportSubjectPublicKeyInfo(Convert.FromBase64String(ServerPublicKey), out _);
         using var cipher = new AesGcm(clientKey.DeriveKeyFromHash(serverKey.PublicKey, HashAlgorithmName.SHA256), 16);
 
-        byte[] plain = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            appId = "silver",
-            baseVersion = "",
-            clientIp = "",
-            env = "",
-            region = "",
-            launchPlatform = "official",
-        });
+        byte[] plain = JsonSerializer.SerializeToUtf8Bytes(payload);
         byte[] body = new byte[12 + plain.Length + 16];
         RandomNumberGenerator.Fill(body.AsSpan(0, 12));
         cipher.Encrypt(body.AsSpan(0, 12), plain, body.AsSpan(12, plain.Length), body.AsSpan(^16));
@@ -271,7 +268,7 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
         string timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
         string nonce = Guid.NewGuid().ToString();
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, ReleaseEndpoint)
+        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = new StringContent(Convert.ToBase64String(body), Encoding.UTF8, "application/json"),
         };
@@ -288,13 +285,13 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
         var envelope = await response.Content.ReadFromJsonAsync<LauncherEnvelope>(cancellationToken: cancellationToken).ConfigureAwait(false);
         if (envelope is not { Code: 0, Data: not null })
         {
-            throw new InvalidDataException($"获取白银之城官方版本失败（错误码：{envelope?.Code}）。");
+            throw new InvalidDataException($"获取白银之城官方数据失败（错误码：{envelope?.Code}）。");
         }
 
         byte[] encrypted = Convert.FromBase64String(envelope.Data);
         if (encrypted.Length < 28)
         {
-            throw new InvalidDataException("白银之城官方版本响应格式无效。");
+            throw new InvalidDataException("白银之城官方响应格式无效。");
         }
         if (response.Headers.TryGetValues("Lys-Sign", out var signatures))
         {
@@ -304,12 +301,26 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
                     Encoding.ASCII.GetBytes(sig),
                     Encoding.ASCII.GetBytes(Sign(encrypted, timestamp, nonce))))
             {
-                throw new InvalidDataException("白银之城官方版本响应签名校验失败。");
+                throw new InvalidDataException("白银之城官方响应签名校验失败。");
             }
         }
 
         byte[] decoded = new byte[encrypted.Length - 28];
         cipher.Decrypt(encrypted.AsSpan(0, 12), encrypted.AsSpan(12, decoded.Length), encrypted.AsSpan(^16), decoded);
+        return decoded;
+    }
+
+    private async Task<SilverPalaceRelease> GetReleaseAsync(CancellationToken cancellationToken)
+    {
+        byte[] decoded = await PostEncryptedAsync(ReleaseEndpoint, new
+        {
+            appId = "silver",
+            baseVersion = "",
+            clientIp = "",
+            env = "",
+            region = "",
+            launchPlatform = "official",
+        }, cancellationToken).ConfigureAwait(false);
         var release = JsonSerializer.Deserialize<SilverPalaceRelease>(decoded, JsonSerializerOptions.Web);
         if (release is null
             || !Version.TryParse(release.Version?.Current, out _)
@@ -323,6 +334,58 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
             throw new NotSupportedException("当前白银之城版本需要 CDN 鉴权下载，暂不支持直连。");
         }
         return release;
+    }
+
+    private async Task<JsonDocument?> GetTemplateManifestCachedAsync(CancellationToken cancellationToken)
+    {
+        if (_cachedTemplateManifest is not null && DateTimeOffset.UtcNow - _cachedTemplateAt < TimeSpan.FromMinutes(30))
+        {
+            return _cachedTemplateManifest;
+        }
+        await _templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_cachedTemplateManifest is not null && DateTimeOffset.UtcNow - _cachedTemplateAt < TimeSpan.FromMinutes(30))
+            {
+                return _cachedTemplateManifest;
+            }
+            byte[] decoded = await PostEncryptedAsync(TemplateEndpoint, new
+            {
+                appId = "silver",
+                language = "zh-CN",
+                region = "cn_release",
+                env = "Release",
+                launchPlatform = "official",
+            }, cancellationToken).ConfigureAwait(false);
+            using var infoDoc = JsonDocument.Parse(decoded);
+            string? cdnPath = infoDoc.RootElement.TryGetProperty("cdnPath", out var cp) ? cp.GetString() : null;
+            if (string.IsNullOrWhiteSpace(cdnPath))
+            {
+                return null;
+            }
+            byte[] zipBytes = await _httpClient.GetByteArrayAsync(cdnPath, cancellationToken).ConfigureAwait(false);
+            using var ms = new MemoryStream(zipBytes);
+            using var archive = new ZipArchive(ms, ZipArchiveMode.Read);
+            var entry = archive.Entries.FirstOrDefault(e => e.Name.Equals("manifest.json", StringComparison.OrdinalIgnoreCase));
+            if (entry is null)
+            {
+                return null;
+            }
+            using var stream = entry.Open();
+            var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
+            _cachedTemplateManifest = doc;
+            _cachedTemplateAt = DateTimeOffset.UtcNow;
+            return doc;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to fetch Silver Palace official launcher template.");
+            return _cachedTemplateManifest;
+        }
+        finally
+        {
+            _templateLock.Release();
+        }
     }
 
     private async Task<SilverPalaceManifest> GetManifestAsync(SilverPalaceRelease release, CancellationToken cancellationToken)
@@ -389,8 +452,11 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
 
     private sealed class SilverPalaceHoYoPlayClient : BasePlatformClient
     {
-        public SilverPalaceHoYoPlayClient(LauncherConfig config, string language) : base(config, language)
+        private readonly SilverPalacePlatformProvider _provider;
+
+        public SilverPalaceHoYoPlayClient(SilverPalacePlatformProvider provider, LauncherConfig config, string language) : base(config, language)
         {
+            _provider = provider;
         }
 
         public override Task<List<GameInfo>> GetGameInfoAsync(CancellationToken cancellationToken = default)
@@ -422,9 +488,30 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
             ]);
         }
 
-        public override Task<List<GameBackgroundInfo>> GetGameBackgroundAsync(CancellationToken cancellationToken = default)
+        public override async Task<List<GameBackgroundInfo>> GetGameBackgroundAsync(CancellationToken cancellationToken = default)
         {
-            return Task.FromResult<List<GameBackgroundInfo>>(
+            string bgUrl = "ms-appx:///Assets/Image/bg_silver_palace.jpg";
+            var manifest = await _provider.GetTemplateManifestCachedAsync(cancellationToken).ConfigureAwait(false);
+            if (manifest is not null
+                && manifest.RootElement.TryGetProperty("modules", out var modules)
+                && modules.TryGetProperty("mainThumbnail", out var thumbs)
+                && thumbs.ValueKind == JsonValueKind.Array)
+            {
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                foreach (var item in thumbs.EnumerateArray().Where(x => IsActive(x, nowMs)).OrderBy(GetSort))
+                {
+                    if (TryGetZhCn(item, out var zh) && zh.TryGetProperty("cdn", out var cdnEl))
+                    {
+                        string? cdn = NormalizeUrl(cdnEl.GetString());
+                        if (!string.IsNullOrWhiteSpace(cdn))
+                        {
+                            bgUrl = cdn;
+                            break;
+                        }
+                    }
+                }
+            }
+            return
             [
                 new GameBackgroundInfo
                 {
@@ -435,36 +522,158 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
                         {
                             Id = "silverpalacebgcn",
                             Type = GameBackground.BACKGROUND_TYPE_UNSPECIFIED,
-                            Background = CreateImage("ms-appx:///Assets/Image/bg_silver_palace.jpg"),
+                            Background = CreateImage(bgUrl),
                             Video = CreateImage(""),
                             Icon = CreateImage("ms-appx:///Assets/Image/icon_silver_palace.png"),
                             Theme = CreateImage(""),
                         }
                     ],
                 }
-            ]);
+            ];
         }
 
-        public override Task<GameContent> GetGameContentAsync(GameId gameId, CancellationToken cancellationToken = default)
+        public override async Task<GameContent> GetGameContentAsync(GameId gameId, CancellationToken cancellationToken = default)
         {
-            return Task.FromResult(new GameContent
+            var banners = new List<GameBanner>();
+            var posts = new List<GamePost>();
+            var manifest = await _provider.GetTemplateManifestCachedAsync(cancellationToken).ConfigureAwait(false);
+            if (manifest is not null && manifest.RootElement.TryGetProperty("modules", out var modules))
+            {
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                if (modules.TryGetProperty("carousel", out var carousel) && carousel.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in carousel.EnumerateArray().Where(x => IsActive(x, nowMs)).OrderBy(GetSort))
+                    {
+                        if (TryGetZhCn(item, out var zh) && zh.TryGetProperty("image", out var img))
+                        {
+                            string? cdn = img.TryGetProperty("cdn", out var c) ? NormalizeUrl(c.GetString()) : null;
+                            string link = (img.TryGetProperty("link", out var l) ? l.GetString() : null) ?? OfficialWebsiteUrl;
+                            if (!string.IsNullOrWhiteSpace(cdn))
+                            {
+                                string slotId = item.TryGetProperty("slotId", out var s) ? s.ToString() : Guid.NewGuid().ToString("N");
+                                banners.Add(new GameBanner
+                                {
+                                    Id = $"sp_banner_{slotId}",
+                                    Image = CreateImage(cdn, link),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                AddPosts(modules, "active", GamePostType.POST_TYPE_ACTIVITY, nowMs, posts);
+                AddPosts(modules, "announcements", GamePostType.POST_TYPE_ANNOUNCE, nowMs, posts);
+                AddPosts(modules, "info", GamePostType.POST_TYPE_INFO, nowMs, posts);
+            }
+
+            if (banners.Count == 0)
+            {
+                banners.Add(new GameBanner
+                {
+                    Id = "sp_banner_fallback",
+                    Image = CreateImage("ms-appx:///Assets/Image/bg_silver_palace.jpg", OfficialWebsiteUrl),
+                });
+            }
+            if (posts.Count == 0)
+            {
+                posts.Add(new GamePost
+                {
+                    Id = "officialsite_silverpalace",
+                    Type = GamePostType.POST_TYPE_INFO,
+                    Title = "白银之城官方网站与最新公告",
+                    Link = OfficialWebsiteUrl,
+                    Date = "",
+                });
+            }
+
+            return new GameContent
             {
                 GameId = gameId,
                 Language = Language,
-                Banners = [],
-                Posts =
-                [
-                    new GamePost
-                    {
-                        Id = "officialsite_silverpalace",
-                        Type = GamePostType.POST_TYPE_INFO,
-                        Title = "白银之城官方网站与最新公告",
-                        Link = OfficialWebsiteUrl,
-                        Date = "",
-                    }
-                ],
+                Banners = banners,
+                Posts = posts,
                 SocialMediaList = [],
-            });
+            };
+        }
+
+        private static void AddPosts(JsonElement modules, string key, string postType, long nowMs, List<GamePost> target)
+        {
+            if (!modules.TryGetProperty(key, out var arr) || arr.ValueKind != JsonValueKind.Array)
+            {
+                return;
+            }
+            foreach (var item in arr.EnumerateArray().Where(x => IsActive(x, nowMs)).OrderBy(GetSort))
+            {
+                if (!TryGetZhCn(item, out var zh))
+                {
+                    continue;
+                }
+                string? title = zh.TryGetProperty("content", out var c) ? c.GetString() : null;
+                if (string.IsNullOrWhiteSpace(title))
+                {
+                    continue;
+                }
+                string link = (zh.TryGetProperty("link", out var l) ? l.GetString() : null) ?? OfficialWebsiteUrl;
+                string date = "";
+                if (item.TryGetProperty("startTime", out var st) && st.TryGetInt64(out long startMs) && startMs > 0)
+                {
+                    date = DateTimeOffset.FromUnixTimeMilliseconds(startMs).ToLocalTime().ToString("MM/dd", CultureInfo.InvariantCulture);
+                }
+                string slotId = item.TryGetProperty("slotId", out var s) ? s.ToString() : Guid.NewGuid().ToString("N");
+                target.Add(new GamePost
+                {
+                    Id = $"sp_{key}_{slotId}",
+                    Type = postType,
+                    Title = title.Trim(),
+                    Link = link,
+                    Date = date,
+                });
+            }
+        }
+
+        private static bool IsActive(JsonElement item, long nowMs)
+        {
+            if (item.TryGetProperty("startTime", out var st) && st.TryGetInt64(out long startMs) && startMs > 0 && nowMs < startMs)
+            {
+                return false;
+            }
+            if (item.TryGetProperty("endTime", out var et) && et.TryGetInt64(out long endMs) && endMs > 0 && nowMs > endMs)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private static int GetSort(JsonElement item)
+        {
+            return item.TryGetProperty("sort", out var s) && s.TryGetInt32(out int val) ? val : int.MaxValue;
+        }
+
+        private static bool TryGetZhCn(JsonElement item, out JsonElement zh)
+        {
+            if (item.TryGetProperty("langs", out var langs) && langs.ValueKind == JsonValueKind.Object)
+            {
+                if (langs.TryGetProperty("zh_CN", out zh))
+                {
+                    return true;
+                }
+                foreach (var prop in langs.EnumerateObject())
+                {
+                    zh = prop.Value;
+                    return true;
+                }
+            }
+            zh = default;
+            return false;
+        }
+
+        private static string? NormalizeUrl(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return null;
+            }
+            return Uri.TryCreate(raw.Trim(), UriKind.Absolute, out var uri) ? uri.AbsoluteUri : raw.Trim();
         }
 
         public override Task<List<GameConfig>> GetGameConfigAsync(IEnumerable<GameId>? gameIds = null, CancellationToken cancellationToken = default)

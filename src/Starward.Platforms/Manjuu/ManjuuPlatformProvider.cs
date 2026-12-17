@@ -453,13 +453,13 @@ public sealed class ManjuuPlatformProvider : IPlatformInstallableProvider
                         Title = "蓝色星原：旅谣",
                         Subtitle = "蓝色星原：旅谣",
                         Introduction = "蓝色星原：旅谣",
-                        Icon = CreateImage("ms-appx:///Assets/Image/card_azur_promilia.jpg"),
+                        Icon = CreateImage("ms-appx:///Assets/Image/icon_azur_promilia.png"),
                         Background = CreateImage("ms-appx:///Assets/Image/bg_azur_promilia.jpg"),
                         Logo = CreateImage("ms-appx:///Assets/Image/logo_azur_promilia.png"),
                         TopLeftLogo = CreateImage("ms-appx:///Assets/Image/logo_azur_promilia.png"),
                         Thumbnail = CreateImage("ms-appx:///Assets/Image/card_azur_promilia.jpg"),
-                        Shortcut = CreateImage("ms-appx:///Assets/Image/card_azur_promilia.jpg"),
-                        WpfIcon = CreateImage("ms-appx:///Assets/Image/card_azur_promilia.jpg"),
+                        Shortcut = CreateImage("ms-appx:///Assets/Image/icon_azur_promilia.png"),
+                        WpfIcon = CreateImage("ms-appx:///Assets/Image/icon_azur_promilia.png"),
                     },
                 }
             ]);
@@ -485,7 +485,7 @@ public sealed class ManjuuPlatformProvider : IPlatformInstallableProvider
                             Type = GameBackground.BACKGROUND_TYPE_UNSPECIFIED,
                             Background = CreateImage(bg),
                             Video = CreateImage(""),
-                            Icon = CreateImage("ms-appx:///Assets/Image/card_azur_promilia.jpg"),
+                            Icon = CreateImage("ms-appx:///Assets/Image/icon_azur_promilia.png"),
                             Theme = CreateImage(""),
                         }
                     ],
