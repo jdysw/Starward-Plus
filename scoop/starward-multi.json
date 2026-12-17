@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/jdysw/Starward-Plus/releases/download/v0.19.6.1/StarwardPlus-0.19.6.1-win-x64.zip",
-      "hash": ""
+      "hash": "c7b0d2c6a74f614533a6970b5a57650ec7c536724bbcccf48d70d2c57487c8b1"
     }
   },
   "bin": "Starward.exe",
