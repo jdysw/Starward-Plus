@@ -54,7 +54,7 @@ Write-Host "Archive : $zipPath"
 Write-Host "SHA256  : $hash"
 
 # Update local manifest template with version, URL, and SHA256
-$manifestPath = Join-Path $PSScriptRoot "starward-multi.json"
+$manifestPath = Join-Path $PSScriptRoot "starward-plus.json"
 if (Test-Path $manifestPath) {
     $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
     $manifest.version = $Version

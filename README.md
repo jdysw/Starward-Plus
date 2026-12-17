@@ -22,7 +22,7 @@ Starward+ 在完整保留上游 Starward 对米哈游全系 PC 游戏支持的�
 
 > [WebP 映像扩展](https://apps.microsoft.com/detail/9pg2dk419drg) 一般情况下系统自带，如果程序无法正常显示背景图片请自行检查是否安装。
 
-在 GitHub Release 下载对应 CPU 架构的压缩包，解压后运行 `Starward.exe` 并按提示操作；也可使用仓库内置的 `scoop/publish-scoop.ps1` 与 `scoop/starward-multi.json` 通过 **Scoop** 安装与管理。
+在 GitHub Release 下载对应 CPU 架构的压缩包，解压后运行 `Starward.exe` 并按提示操作；也可使用仓库内置的 `scoop/publish-scoop.ps1` 与 `scoop/starward-plus.json` 通过 **Scoop** 安装与管理。
 
 ### 版本号规则
 

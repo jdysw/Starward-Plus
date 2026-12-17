@@ -35,6 +35,6 @@
   ],
   "notes": [
     "Data, Cache, and config.ini are persisted automatically in Scoop's persist directory.",
-    "Built-in self-update is disabled automatically under Scoop; update via 'scoop update starward-multi'."
+    "Built-in self-update is disabled automatically under Scoop; update via 'scoop update starward-plus'."
   ]
 }
