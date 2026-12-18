@@ -10,6 +10,10 @@ on:
         description: '版本号（例如 0.19.6.3，不含 v 前缀）'
         required: true
         type: string
+      notes:
+        description: '更新说明（可选；留空则自动根据上一个版本以来的提交记录生成）'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -59,14 +63,33 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CUSTOM_NOTES: ${{ inputs.notes }}
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
           $ver = "${{ steps.ver.outputs.version }}"
           $zip = "publish/scoop/${{ steps.ver.outputs.asset }}"
           $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 
+          $customNotes = if ($env:CUSTOM_NOTES) { $env:CUSTOM_NOTES.Trim() } else { "" }
+          if (-not [string]::IsNullOrWhiteSpace($customNotes)) {
+            $changelog = $customNotes
+          } else {
+            $prevTag = (git tag --list 'v*' --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1)
+            $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD~20..HEAD" }
+            $commits = git log $range --no-merges --pretty=format:"- %s (%h)" |
+              Where-Object { $_ -and $_ -notmatch '\[skip ci\]' -and $_ -notmatch '^- chore\(scoop\):' }
+            if ($commits) {
+              $changelog = ($commits -join "`n")
+            } else {
+              $changelog = "- 常规维护与构建更新"
+            }
+          }
+
           $notes = @"
           ## Starward+ $tag
+
+          ### 更新内容
+          $changelog
 
           ### 安装 / 更新方式
           - **Scoop 更新**：
@@ -75,7 +98,7 @@ jobs:
             ``````
           - **Scoop 首次安装**：
             ``````powershell
-            scoop install https://raw.githubusercontent.com/${{ github.repository }}/main/scoop/starward-plus.json
+            scoop install https://raw.githubusercontent.com/${{ github.repository }}/refs/heads/main/scoop/starward-plus.json
             ``````
           - **便携版**：下载 ``${{ steps.ver.outputs.asset }}`` 解压后运行 ``Starward.exe``
 
