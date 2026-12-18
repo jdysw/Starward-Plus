@@ -12,6 +12,7 @@ using Starward.GameInstall;
 using Starward.Helpers;
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Vanara.PInvoke;
 using Windows.System;
@@ -25,6 +26,8 @@ public sealed partial class GameBannerAndPost : UserControl
 
 
     private Microsoft.UI.Dispatching.DispatcherQueueTimer _bannerTimer;
+
+    private CancellationTokenSource? _updateCts;
 
 
     private readonly ILogger<GameBannerAndPost> _logger = AppConfig.GetLogger<GameBannerAndPost>();
@@ -61,14 +64,22 @@ public sealed partial class GameBannerAndPost : UserControl
         WeakReferenceMessenger.Default.Register<MainWindowStateChangedMessage>(this, OnMainWindowStateChanged);
         WeakReferenceMessenger.Default.Register<GameNoticeWindowClosedMessage>(this, OnGameNoticeWindowClosed);
         WeakReferenceMessenger.Default.Register<GameAnnouncementSettingChangedMessage>(this, OnGameAnnouncementSettingChanged);
-        await UpdateGameContentAsync();
-        await UpdateGameNoticeAlertAsync();
+        _updateCts?.Cancel();
+        _updateCts?.Dispose();
+        _updateCts = new CancellationTokenSource();
+        CancellationToken token = _updateCts.Token;
+        ApplyCachedGameContent();
+        await UpdateGameContentAsync(token);
+        await UpdateGameNoticeAlertAsync(token);
     }
 
 
     private void GameBannerAndPost_Unloaded(object sender, RoutedEventArgs e)
     {
         WeakReferenceMessenger.Default.UnregisterAll(this);
+        _updateCts?.Cancel();
+        _updateCts?.Dispose();
+        _updateCts = null;
         _bannerTimer.Stop();
         _bannerTimer.Tick -= _bannerTimer_Tick;
         Banners = null;
@@ -167,11 +178,35 @@ public sealed partial class GameBannerAndPost : UserControl
 
 
 
-    private async Task UpdateGameContentAsync()
+    private void ApplyCachedGameContent()
     {
         try
         {
-            var content = await _hoYoPlayService.GetGameContentAsync(CurrentGameId);
+            if (CurrentGameId is null || !AppConfig.EnableBannerAndPost)
+            {
+                return;
+            }
+            var cached = _hoYoPlayService.GetCachedGameContent(CurrentGameId);
+            if (cached is not null)
+            {
+                Banners = cached.Banners;
+                PostGroups = GamePostGroup.FromGameContent(cached);
+                ShowBannerAndPost = true;
+            }
+        }
+        catch { }
+    }
+
+
+    private async Task UpdateGameContentAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var content = await _hoYoPlayService.GetGameContentAsync(CurrentGameId, cancellationToken);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
             if (content is null || !AppConfig.EnableBannerAndPost)
             {
                 ShowBannerAndPost = false;
@@ -181,6 +216,7 @@ public sealed partial class GameBannerAndPost : UserControl
             PostGroups = GamePostGroup.FromGameContent(content);
             ShowBannerAndPost = true;
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Get game launcher content ({CurrentGameId})", CurrentGameId);
@@ -190,10 +226,14 @@ public sealed partial class GameBannerAndPost : UserControl
 
 
 
-    private async Task UpdateGameNoticeAlertAsync()
+    private async Task UpdateGameNoticeAlertAsync(CancellationToken cancellationToken = default)
     {
         try
         {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
             if (GameFeatureConfig.FromGameId(CurrentGameId).InGameNoticesWindow)
             {
                 Button_InGameNotices.Visibility = Visibility.Visible;
@@ -209,9 +249,14 @@ public sealed partial class GameBannerAndPost : UserControl
             }
             else
             {
-                IsGameNoticesAlert = await _gameNoticeService.IsNoticeAlertAsync(CurrentGameId.GameBiz);
+                bool alert = await _gameNoticeService.IsNoticeAlertAsync(CurrentGameId.GameBiz);
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    IsGameNoticesAlert = alert;
+                }
             }
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Get game launcher content ({CurrentGameId})", CurrentGameId);

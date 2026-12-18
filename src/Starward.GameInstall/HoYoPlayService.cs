@@ -295,6 +295,17 @@ public class HoYoPlayService
     }
 
 
+    public GameContent? GetCachedGameContent(GameId gameId)
+    {
+        try
+        {
+            return _cache.GetOrDefault<GameContent>($"{nameof(GameContent)}_{gameId.Id}");
+        }
+        catch { }
+        return null;
+    }
+
+
     /// <summary>
     /// 游戏安装包
     /// </summary>

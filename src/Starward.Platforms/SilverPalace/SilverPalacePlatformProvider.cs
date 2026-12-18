@@ -28,8 +28,10 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
     private const string ReleaseEndpoint = "https://launch-server-ob.leyuansu.com/api/v2/launch/getGameDataV7";
     private const string TemplateEndpoint = "https://launch-server-ob.leyuansu.com/api/v2/template/getCurrentVersionV2";
 
-    private const string ExeFileName = "SilverPalaceClient.exe";
-    private const string ShippingExeRelPath = "SilverPalace\\Binaries\\Win64\\SilverPalaceClient-Win64-Shipping.exe";
+    public const string ExeFileName = "SilverPalaceClient.exe";
+    public const string ShippingProcessName = "SilverPalaceClient-Win64-Shipping";
+    private const string ShippingExecutableName = ShippingProcessName + ".exe";
+    private const string ShippingExeRelPath = "SilverPalace\\Binaries\\Win64\\" + ShippingExecutableName;
     private const string InstallDirName = "Silver Palace";
     private const string ScreenshotRelDir = "SilverPalace\\Saved\\Screenshots";
     private const string OfficialWebsiteUrl = "https://silverpalace.leyuansu.com/zh-cn";
@@ -44,7 +46,34 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
 
     public string ProviderId => "silverpalace";
 
-    public IReadOnlyList<string> GetFallbackProcessNames(GameId gameId) => ["SilverPalaceClient-Win64-Shipping"];
+    public IReadOnlyList<string> GetFallbackProcessNames(GameId gameId) => [ShippingProcessName];
+
+    // Adapted from WGecy/SilverPalaceQuickLaunch v1.2.0 (MIT).
+    public static string? FindShippingExecutable(string? input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return null;
+        string path = input.Trim();
+        if (path.Length >= 2 && path[0] == '"' && path[^1] == '"')
+            path = path[1..^1].Trim();
+        if (File.Exists(path))
+        {
+            string fileName = Path.GetFileName(path);
+            if (string.Equals(fileName, ShippingExecutableName, StringComparison.OrdinalIgnoreCase))
+                return Path.GetFullPath(path);
+            if (!string.Equals(fileName, ExeFileName, StringComparison.OrdinalIgnoreCase))
+                return null;
+            string sibling = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!, ShippingExeRelPath);
+            return File.Exists(sibling) ? sibling : null;
+        }
+        if (!Directory.Exists(path)) return null;
+        string folder = Path.GetFullPath(path);
+        foreach (string relative in new[] { ShippingExeRelPath, ShippingExecutableName, Path.Combine(InstallDirName, ShippingExeRelPath) })
+        {
+            string candidate = Path.Combine(folder, relative);
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
+    }
 
     public bool RequiresAdministrator(GameId gameId) => true;
 

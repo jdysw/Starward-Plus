@@ -6,9 +6,12 @@ using Starward.Core.HoYoPlay;
 using Starward.Features.Database;
 using Starward.Features.GameLauncher;
 using Starward.GameInstall;
+using Starward.Platforms;
+using Starward.Platforms.SilverPalace;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Starward.Features.PlayTime;
@@ -241,14 +244,17 @@ internal class PlayTimeRecordService
     /// <param name="gameId"></param>
     /// <param name="pid"></param>
     /// <returns></returns>
-    public async Task StartProcessToLogAsync(GameId gameId, int pid)
+    public async Task StartProcessToLogAsync(GameId gameId, int pid, string? lifetimeMapping = null)
     {
         try
         {
-            Process process = Process.GetProcessById(pid);
+            using Process process = Process.GetProcessById(pid);
             var biz = gameId.GameBiz;
-            string name = await GetGameExeNameWithoutExtensionAsync(gameId);
-            if (process.ProcessName != name)
+            bool isSilverPalaceShipping = gameId == PlatformIds.SilverPalaceCN
+                && string.Equals(process.ProcessName, SilverPalacePlatformProvider.ShippingProcessName, StringComparison.OrdinalIgnoreCase);
+            string name = isSilverPalaceShipping ? SilverPalacePlatformProvider.ShippingProcessName
+                : await GetGameExeNameWithoutExtensionAsync(gameId);
+            if (!string.Equals(process.ProcessName, name, StringComparison.OrdinalIgnoreCase))
             {
                 _logger.LogWarning("Game process ({biz}, {gamePid}) is not the expected process ({name})", biz, pid, process.ProcessName);
                 return;
@@ -260,12 +266,21 @@ internal class PlayTimeRecordService
                 return;
             }
 
-            Process? p = Process.Start(new ProcessStartInfo
+            var start = new ProcessStartInfo
             {
                 FileName = AppConfig.StarwardExecutePath,
                 Arguments = $"playtime --biz {biz} --pid {process.Id}",
                 CreateNoWindow = true,
-            });
+            };
+            // CLI and protocol callers exit immediately after launch. Let the recorder
+            // hold a read-only reference before returning control to those callers.
+            using var ready = isSilverPalaceShipping && lifetimeMapping != null
+                ? new EventWaitHandle(false, EventResetMode.ManualReset, lifetimeMapping + ".ready")
+                : null;
+            if (ready != null) start.Environment[PlayTimeSession.MappingVariable] = lifetimeMapping;
+            using Process? p = Process.Start(start);
+            if (ready != null && p != null && !await Task.Run(() => ready.WaitOne(TimeSpan.FromSeconds(10))))
+                _logger.LogWarning("Playtime recorder did not acknowledge the session for PID {pid}.", pid);
             _logger.LogInformation("Start process to log play time: GameBiz {biz}, Pid {pid}, ProcessId {processId}", biz, pid, p?.Id);
         }
         catch (Exception ex)

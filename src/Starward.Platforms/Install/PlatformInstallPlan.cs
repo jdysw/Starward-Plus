@@ -24,7 +24,11 @@ public sealed record PlatformDownloadItem(
     string? Md5,
     bool IsArchive = false,
     bool IsSingleEntryZip = false,
-    string? ZipMd5 = null);
+    string? ZipMd5 = null)
+{
+    // A raw, uncompressed file inside a larger CDN object.
+    public (long Offset, long ContainerSize)? SourceRange { get; init; }
+}
 
 public sealed record PlatformInstallPlan(
     GameId GameId,

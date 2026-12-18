@@ -400,6 +400,23 @@ public static partial class AppConfig
     }
 
 
+    public static string? SilverPalaceDeviceUdid
+    {
+        get => GetValue<string>();
+        set => SetValue(value);
+    }
+
+
+    /// <summary>
+    /// 异环国服使用免官方启动器原生直连启动（默认开启，兼容性不匹配时自动回退官方登录组件）
+    /// </summary>
+    public static bool NevernessUseNativeLaunch
+    {
+        get => GetValue(true);
+        set => SetValue(value);
+    }
+
+
     public static long GetLastUidInGachaLogPage(GameBiz game)
     {
         return GetValue<long>(default, "LastGachaUid", game.Game);

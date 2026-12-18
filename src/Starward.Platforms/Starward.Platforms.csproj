@@ -4,10 +4,17 @@
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
   </PropertyGroup>
 
   <ItemGroup>
+    <None Update="SilverPalace/SilverPalaceQuickLaunch.LICENSE.txt"
+          TargetPath="licenses/SilverPalaceQuickLaunch.LICENSE.txt"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="Neverness/Hi3Helper.Plugin.NTE.LICENSE.txt"
+          TargetPath="licenses/Hi3Helper.Plugin.NTE.LICENSE.txt"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <ProjectReference Include="..\Starward.Core\Starward.Core.csproj" />
   </ItemGroup>
 

@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using Starward.Core;
 using Starward.Core.HoYoPlay;
 using Starward.Platforms.Install;
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
@@ -28,11 +29,11 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
     private const string PatcherAesIv = "PatcherSDK000000";
     private const string DefaultVersionIniUrl = "https://yhcdn1.wmupd.com/hd/publish_ob/launcher/Version.ini";
     private const string OfficialWebsiteUrl = "https://yh.wanmei.com/";
-    private const string ExeFileName = "HTGame.exe";
+    public const string ExeFileName = "HTGame.exe";
     private const string InstallDirName = "NevernessToEverness";
     private const string ScreenshotRelDir = "Client\\WindowsNoEditor\\HT\\Saved\\Screenshots";
 
-    // Prefer launching the UE game binary directly (skipping NTELauncher); fall back to NTELauncher only if client is absent.
+    // Used for installation and process detection. The launcher is not a game process.
     private static readonly string[] PreferredExeRelPaths =
     [
         "Client\\WindowsNoEditor\\HT\\Binaries\\Win64\\HTGame.exe",
@@ -43,8 +44,6 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
         "HT\\Binaries\\Win64\\HT-Win64-Shipping.exe",
         "Client\\Binaries\\Win64\\NTE-Win64-Shipping.exe",
         "NTE.exe",
-        "NTELauncher.exe",
-        "NTELauncher\\NTELauncher.exe",
     ];
 
     private readonly HttpClient _httpClient;
@@ -55,6 +54,11 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
     private DateTimeOffset _cachedClientVersionAt;
 
     public string ProviderId => "neverness";
+
+    // The official CN host owns the login window and SDK connection for the
+    // lifetime of HTGame. Starting HTGame alone only reaches the title screen.
+    public static ProcessStartInfo CreateLoginHostStartInfo(string? installPath)
+        => NevernessLaunchHelper.InspectAndBuildHostStartInfo(installPath).StartInfo;
 
     public IReadOnlyList<string> GetFallbackProcessNames(GameId gameId) => ["HTGame", "HT-Win64-Shipping", "NTE-Win64-Shipping"];
 
@@ -130,7 +134,37 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
             }
         }
 
-        // 2. Fallback to NTELauncher/Config/Config.ini (UTF-16LE or UTF-8)
+        // 2. Fallback to Collapse/third-party local version metadata if present
+        string collapseResList = Path.Combine(installPath, ".collapse-nte", "installed", "1289", "ResList.xml");
+        if (File.Exists(collapseResList))
+        {
+            try
+            {
+                string text = ReadIniWithEncodingDetection(collapseResList);
+                var m = Regex.Match(text, @"<ResList\b[^>]*\bversion=""([^""]+)""", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+                if (m.Success && BasePlatformClient.TryParseLooseVersion(m.Groups[1].Value.Trim(), out var ver) && ver is not null && ver > new Version(0, 0))
+                {
+                    return Task.FromResult<Version?>(ver);
+                }
+            }
+            catch { }
+        }
+        string collapseCfg = Path.Combine(installPath, ".collapse_nte_config");
+        if (File.Exists(collapseCfg))
+        {
+            try
+            {
+                string text = ReadIniWithEncodingDetection(collapseCfg);
+                var m = Regex.Match(text, @"^GameVersion\s*=\s*(.+)$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+                if (m.Success && BasePlatformClient.TryParseLooseVersion(m.Groups[1].Value.Trim(), out var ver) && ver is not null && ver > new Version(0, 0))
+                {
+                    return Task.FromResult<Version?>(ver);
+                }
+            }
+            catch { }
+        }
+
+        // 3. Fallback to NTELauncher/Config/Config.ini (UTF-16LE or UTF-8)
         string configIni = Path.Combine(installPath, "NTELauncher", "Config", "Config.ini");
         if (File.Exists(configIni))
         {
@@ -255,17 +289,9 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
                 byte[] xmlBytes = DecodePatcherXml0(File.ReadAllBytes(path));
                 var doc = XDocument.Parse(Encoding.UTF8.GetString(xmlBytes));
                 var map = new Dictionary<string, (long Size, string? Md5)>(StringComparer.OrdinalIgnoreCase);
-                foreach (var el in doc.Descendants("Res"))
+                foreach (var item in ReadManifestItems(doc))
                 {
-                    string? filename = el.Attribute("filename")?.Value?.Trim();
-                    string? md5 = el.Attribute("md5")?.Value?.Trim().ToLowerInvariant();
-                    if (!string.IsNullOrWhiteSpace(filename)
-                        && long.TryParse(el.Attribute("filesize")?.Value?.Trim(), out long size)
-                        && size >= 0)
-                    {
-                        string normalized = filename.Replace('\\', '/').TrimStart('/');
-                        map[normalized] = (size, md5);
-                    }
+                    map[item.RelativePath] = (item.Size, item.Md5);
                 }
                 if (map.Count > 0)
                 {
@@ -277,6 +303,46 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
             }
         }
         return null;
+    }
+
+    // Res is a standalone object. Pak/Entry is a raw slice of the parent object;
+    // "start" includes the record header, "offset" points to the file itself.
+    private static IEnumerable<PlatformDownloadItem> ReadManifestItems(XDocument doc)
+    {
+        static string Hash(XElement element)
+        {
+            string? hash = ((string?)element.Attribute("md5"))?.Trim().ToLowerInvariant();
+            return hash is { Length: 32 } && hash.All(Uri.IsHexDigit)
+                ? hash : throw new InvalidDataException("异环资源清单 MD5 无效。");
+        }
+
+        static long Number(XElement element, string key) =>
+            long.TryParse((string?)element.Attribute(key), out long value) && value >= 0
+                ? value : throw new InvalidDataException($"异环资源清单 {key} 无效。");
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var el in doc.Descendants().Where(e => e.Name == "Res" || e.Name == "Entry"))
+        {
+            bool packed = el.Name == "Entry";
+            var source = packed ? el.Parent! : el;
+            string path = ((string?)el.Attribute(packed ? "name" : "filename") ?? "").Trim().Replace('\\', '/');
+            if (path.Contains(':') || path.Split('/').Any(p => p is "" or "." or "..") || !seen.Add(path))
+                throw new InvalidDataException($"异环资源路径无效或重复：{path}");
+
+            string hash = Hash(source);
+            long length = Number(source, "filesize");
+            long size = packed ? Number(el, "size") : length;
+            long offset = packed ? Number(el, "offset") : 0;
+            if (packed && (source.Name != "Pak" || size == 0 || offset > length - size))
+                throw new InvalidDataException($"异环包内文件范围无效：{path}");
+
+            string suffix = $"/Res/{hash[0]}/{hash}.{length}";
+            yield return new PlatformDownloadItem(path, ClientResPrimaryBase + suffix,
+                [ClientResBackupBase + suffix], size, packed ? Hash(el) : hash)
+            {
+                SourceRange = packed ? (offset, length) : null
+            };
+        }
     }
 
     private async Task<PlatformInstallPlan?> BuildClientPlanAsync(GameId gameId, bool isPredownload, CancellationToken cancellationToken)
@@ -317,34 +383,7 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
         }
 
         var doc = XDocument.Parse(Encoding.UTF8.GetString(xmlBytes));
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var items = new List<PlatformDownloadItem>();
-
-        foreach (var el in doc.Descendants("Res"))
-        {
-            string? filename = el.Attribute("filename")?.Value?.Trim();
-            string? md5 = el.Attribute("md5")?.Value?.Trim().ToLowerInvariant();
-            string? sizeStr = el.Attribute("filesize")?.Value?.Trim();
-            if (string.IsNullOrWhiteSpace(filename) || string.IsNullOrWhiteSpace(md5) || !long.TryParse(sizeStr, out long size) || size < 0)
-            {
-                continue;
-            }
-            string normalized = filename.Replace('\\', '/').TrimStart('/');
-            if (normalized.Contains("..", StringComparison.Ordinal) || !seen.Add(normalized))
-            {
-                continue;
-            }
-            char shard = md5[0];
-            string primaryUrl = $"{ClientResPrimaryBase}/Res/{shard}/{md5}.{size}";
-            string backupUrl = $"{ClientResBackupBase}/Res/{shard}/{md5}.{size}";
-            items.Add(new PlatformDownloadItem(
-                normalized,
-                primaryUrl,
-                [backupUrl],
-                size,
-                md5,
-                IsArchive: false));
-        }
+        var items = ReadManifestItems(doc).ToList();
 
         if (items.Count == 0)
         {
@@ -440,7 +479,7 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
         return Task.FromResult(ResolveExeSync(installPath));
     }
 
-    private static string? ResolveExeSync(string installPath)
+    internal static string? ResolveExeSync(string installPath)
     {
         if (string.IsNullOrWhiteSpace(installPath))
         {
@@ -483,7 +522,7 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
         return (version, fileListUrl);
     }
 
-    private static string ReadIniWithEncodingDetection(string path)
+    internal static string ReadIniWithEncodingDetection(string path)
     {
         byte[] bytes = File.ReadAllBytes(path);
         if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)

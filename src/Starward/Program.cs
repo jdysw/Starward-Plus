@@ -67,6 +67,7 @@ public static class Program
             GameBiz biz = (GameBiz)config.GetValue<string>("biz");
             if (pid > 0)
             {
+                using var lifetime = Features.PlayTime.PlayTimeSession.OpenInherited();
                 var playtime = AppConfig.GetService<Features.PlayTime.PlayTimeRecordService>();
                 await playtime.LogPlayTimeAsync(biz, pid);
             }

@@ -1,16 +1,20 @@
 ﻿using CommunityToolkit.Mvvm.Messaging;
 using Microsoft.Extensions.Logging;
+using Microsoft.UI.Windowing;
 using Starward.Core;
 using Starward.Core.HoYoPlay;
 using Starward.Features.GameSelector;
 using Starward.Features.GameSetting;
 using Starward.Features.Passport;
 using Starward.Features.PlayTime;
+using Starward.Features.ViewHost;
 using Starward.GameInstall;
 using Starward.GameInstall.HotUpdate;
 using Starward.GameInstall.Model;
 using Starward.Helpers;
 using Starward.Platforms;
+using Starward.Platforms.Neverness;
+using Starward.Platforms.SilverPalace;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -39,6 +43,8 @@ internal partial class GameLauncherService
     private readonly GenshinHotUpdateService _genshinHotUpdateService;
 
     private readonly PlatformRegistry _platformRegistry;
+
+    private NevernessNativeGameHost? _nevernessNativeHost;
 
 
     public GameLauncherService(ILogger<GameLauncherService> logger,
@@ -389,6 +395,9 @@ internal partial class GameLauncherService
     /// <returns></returns>
     public static string? GetGameExeName(GameId gameId)
     {
+        // CLI and protocol entry points do not initialize the GUI launcher selection.
+        if (gameId == PlatformIds.SilverPalaceCN) return SilverPalacePlatformProvider.ExeFileName;
+        if (gameId == PlatformIds.NevernessCN) return NevernessPlatformProvider.ExeFileName;
         string? name = gameId.Id switch
         {
             GameId.bh3_cn or GameId.bh3_glb or GameId.bh3_os or GameId.bh3_kr or GameId.bh3_asia or GameId.bh3_jp => "BH3.exe",
@@ -516,8 +525,43 @@ internal partial class GameLauncherService
             {
                 throw new Exception($"Game is running: {existingProcess.ProcessName}.exe ({existingProcess.Id}).");
             }
+            // Native Silver Palace direct launch (ported from WGecy/SilverPalaceQuickLaunch).
+            // Used by default for Silver Palace, and also seamlessly handles legacy configs pointing to SilverPalaceQuickLaunch.exe.
+            if (gameId == PlatformIds.SilverPalaceCN)
+            {
+                bool useCustomThirdPartyTool = AppConfig.GetEnableThirdPartyTool(gameId)
+                    && AppConfig.GetThirdPartyToolPath(gameId) is string configuredTool
+                    && !string.IsNullOrWhiteSpace(configuredTool)
+                    && !string.Equals(Path.GetFileName(configuredTool), "SilverPalaceQuickLaunch.exe", StringComparison.OrdinalIgnoreCase);
+                if (!useCustomThirdPartyTool)
+                {
+                    string shipping = SilverPalacePlatformProvider.FindShippingExecutable(installPath ?? GetGameInstallPath(gameId))
+                        ?? throw new InvalidOperationException("未找到白银之城 Shipping 客户端，请检查游戏安装目录。");
+                    cancellation.ThrowIfCancellationRequested();
+                    string? deviceUdid = AppConfig.SilverPalaceDeviceUdid;
+                    if (!SilverPalaceQuickLauncher.IsValidDeviceUdid(deviceUdid))
+                    {
+                        deviceUdid = SilverPalaceQuickLauncher.GenerateDeviceUdid();
+                        AppConfig.SilverPalaceDeviceUdid = deviceUdid;
+                    }
+                    var session = SilverPalaceQuickLauncher.CreateSession(shipping, deviceUdid!, AppConfig.GetStartArgument(gameId));
+                    try
+                    {
+                        Process game = session.StartProcess();
+                        session.AttachLifetime(game.Id, _logger);
+                        _logger.LogInformation("Started Silver Palace (PID: {Pid}).", game.Id);
+                        await _playTimeRecorderService.StartProcessToLogAsync(gameId, game.Id, session.SectionName);
+                        return game;
+                    }
+                    catch
+                    {
+                        session.Dispose();
+                        throw;
+                    }
+                }
+            }
             string? exe = null, verb = null;
-            if (Directory.Exists(installPath))
+            if (gameId != PlatformIds.NevernessCN && Directory.Exists(installPath))
             {
                 var e = Path.Join(installPath, await GetGameExeNameAsync(gameId, cancellation));
                 if (File.Exists(e))
@@ -544,6 +588,41 @@ internal partial class GameLauncherService
                     SetThirdPartyToolPath(gameId, null);
                     _logger.LogWarning("Third party tool not found: {path}", exe);
                 }
+            }
+            if (gameId == PlatformIds.NevernessCN && !thirdPartyTool)
+            {
+                string? targetInstallPath = string.IsNullOrWhiteSpace(installPath) ? GetGameInstallPath(gameId) : installPath;
+                if (AppConfig.NevernessUseNativeLaunch)
+                {
+                    try
+                    {
+                        Interlocked.Exchange(ref _nevernessNativeHost, null)?.Dispose();
+                        var (nativeHost, gameProcess) = await NevernessNativeGameHost.StartAsync(
+                            targetInstallPath,
+                            AppConfig.GetStartArgument(gameId),
+                            ShowNevernessLoginDialogAsync,
+                            reason => FallbackNevernessToOfficialHostAsync(gameId, targetInstallPath, reason),
+                            _logger,
+                            cancellation);
+                        Interlocked.Exchange(ref _nevernessNativeHost, nativeHost)?.Dispose();
+                        _logger.LogInformation("Started Neverness CN directly via native SDK host (PID: {Pid}).", gameProcess.Id);
+                        await _playTimeRecorderService.StartProcessToLogAsync(gameId, gameProcess.Id);
+                        return gameProcess;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (FileNotFoundException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Neverness native CN launch failed; falling back to official NTEGame.exe login host.");
+                    }
+                }
+                return await StartNevernessViaOfficialHostAsync(gameId, targetInstallPath, cancellation);
             }
             if (string.IsNullOrWhiteSpace(exe))
             {
@@ -697,6 +776,149 @@ internal partial class GameLauncherService
         if (gameId.GameBiz.Game is GameBiz.hk4e)
         {
             GameSettingService.SetGenshinEnableHDR(gameId.GameBiz, AppConfig.EnableGenshinHDR);
+        }
+    }
+
+
+    private async Task ShowNevernessLoginDialogAsync(NevernessLoginSession session, CancellationToken cancellationToken)
+    {
+        var window = MainWindow.Current;
+        if (window is null)
+        {
+            _logger.LogWarning("Cannot show Neverness login dialog because MainWindow.Current is unavailable.");
+            return;
+        }
+
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool enqueued = window.DispatcherQueue.TryEnqueue(async () =>
+        {
+            OverlappedPresenter? presenter = window.AppWindow?.Presenter as OverlappedPresenter;
+            bool previousTopMost = presenter?.IsAlwaysOnTop ?? false;
+            try
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    tcs.TrySetCanceled(cancellationToken);
+                    return;
+                }
+                if (presenter is not null)
+                {
+                    presenter.IsAlwaysOnTop = true;
+                }
+                window.Show();
+                window.Activate();
+                User32.ShowWindow(window.WindowHandle, ShowWindowCommand.SW_RESTORE);
+                User32.BringWindowToTop(window.WindowHandle);
+                User32.SetForegroundWindow(window.WindowHandle);
+                var xamlRoot = window.Content?.XamlRoot;
+                if (xamlRoot is null)
+                {
+                    _logger.LogWarning("Cannot show Neverness login dialog because MainWindow XamlRoot is unavailable.");
+                    tcs.TrySetResult();
+                    return;
+                }
+                var dialog = new NevernessLoginDialog(session, cancellationToken)
+                {
+                    XamlRoot = xamlRoot,
+                };
+                await dialog.ShowAsync();
+                tcs.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to show Neverness login dialog.");
+                tcs.TrySetException(ex);
+            }
+            finally
+            {
+                if (presenter is not null)
+                {
+                    presenter.IsAlwaysOnTop = previousTopMost;
+                }
+                if (AppConfig.StartGameAction is StartGameAction.Hide)
+                {
+                    window.Hide();
+                }
+                else if (AppConfig.StartGameAction is StartGameAction.Minimize)
+                {
+                    window.Minimize();
+                }
+                try
+                {
+                    if (await GetGameProcessAsync(PlatformIds.NevernessCN, CancellationToken.None) is Process game && game.MainWindowHandle != nint.Zero)
+                    {
+                        User32.SetForegroundWindow(game.MainWindowHandle);
+                    }
+                }
+                catch { }
+            }
+        });
+
+        if (!enqueued)
+        {
+            _logger.LogWarning("Failed to enqueue Neverness login dialog on UI thread.");
+            return;
+        }
+
+        await tcs.Task.ConfigureAwait(false);
+    }
+
+
+    private async Task<Process> StartNevernessViaOfficialHostAsync(GameId gameId, string? targetInstallPath, CancellationToken cancellation)
+    {
+        var preflight = NevernessLaunchHelper.InspectAndBuildHostStartInfo(targetInstallPath, _logger);
+        cancellation.ThrowIfCancellationRequested();
+        bool hostAlreadyRunning = NevernessLaunchHelper.IsLoginHostRunningInCurrentSession();
+        // The host may forward /autoplay to an existing instance and exit.
+        // Only the stabilized HTGame process should be returned to the UI and playtime recorder.
+        using var host = Process.Start(preflight.StartInfo);
+        var fallbackNames = _platformRegistry.GetFallbackProcessNames(gameId);
+        var timer = Stopwatch.StartNew();
+        while (timer.Elapsed < TimeSpan.FromSeconds(90))
+        {
+            await Task.Delay(500, cancellation);
+            if (await GetGameProcessAsync(gameId, cancellation) is Process detected)
+            {
+                Process? stabilized = await NevernessLaunchHelper.StabilizeGameProcessAsync(
+                    detected,
+                    fallbackNames,
+                    cancellation,
+                    _logger);
+                if (stabilized is not null)
+                {
+                    _logger.LogInformation("Neverness login host started stable game PID {Pid}.", stabilized.Id);
+                    await _playTimeRecorderService.StartProcessToLogAsync(gameId, stabilized.Id);
+                    return stabilized;
+                }
+                continue;
+            }
+            if (!hostAlreadyRunning && host is not null)
+            {
+                try
+                {
+                    if (host.HasExited && host.ExitCode != 0 && !NevernessLaunchHelper.IsLoginHostRunningInCurrentSession())
+                    {
+                        throw new InvalidOperationException($"异环国服登录组件异常退出（退出码：{host.ExitCode}），请检查官方启动器状态或修复游戏。");
+                    }
+                }
+                catch (Win32Exception) { }
+            }
+        }
+        throw new TimeoutException("异环登录组件启动后未检测到游戏，请检查官方启动器中的更新或提示。");
+    }
+
+
+    private async Task FallbackNevernessToOfficialHostAsync(GameId gameId, string? targetInstallPath, string reason)
+    {
+        try
+        {
+            _logger.LogWarning("Falling back to Neverness official login host. Reason: {Reason}", reason);
+            Interlocked.Exchange(ref _nevernessNativeHost, null)?.Dispose();
+            await StartNevernessViaOfficialHostAsync(gameId, targetInstallPath, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Automatic fallback to Neverness official login host failed.");
         }
     }
 

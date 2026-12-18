@@ -312,6 +312,32 @@
                             <ComboBoxItem Content="{x:Bind lang:Lang.ExperienceSettingPage_MinimizeToSystemTray, Mode=OneTime}" Tag="{x:Bind local:StartGameAction.Hide, Mode=OneTime}" />
                         </ComboBox>
 
+                        <!--  异环登录方式  -->
+                        <StackPanel x:Name="StackPanel_NevernessLoginMode"
+                                    Margin="0,4,0,0"
+                                    Spacing="8"
+                                    Visibility="Collapsed">
+                            <TextBlock Text="异环登录方式" />
+                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                <ComboBox Height="36"
+                                          MinWidth="280"
+                                          Padding="18.5,0,0,0"
+                                          BorderThickness="0"
+                                          CornerRadius="8"
+                                          SelectedIndex="{x:Bind NevernessLoginModeIndex, Mode=TwoWay}">
+                                    <ComboBoxItem Content="原生登录（免官方启动器，需管理员权限）" />
+                                    <ComboBoxItem Content="调用官方启动器登录（NTEGame.exe）" />
+                                </ComboBox>
+                                <Button Height="36"
+                                        BorderThickness="0"
+                                        Command="{x:Bind ClearNevernessSavedSessionCommand}"
+                                        CornerRadius="8"
+                                        Visibility="{x:Bind NevernessHasSavedSession, Converter={StaticResource BoolToVisibilityConverter}}">
+                                    <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="清除已保存会话" />
+                                </Button>
+                            </StackPanel>
+                        </StackPanel>
+
                         <!--  使用 CMD 启动游戏  -->
                         <StackPanel Margin="0,4,0,0"
                                     Orientation="Horizontal"

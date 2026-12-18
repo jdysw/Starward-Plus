@@ -171,10 +171,10 @@ public sealed partial class AppBackground : UserControl
             IsUpdateBackgroundRunning = true;
             GameBackgrounds = null;
             CurrentGameBackground = null;
-            ThemeImageUrl = null;
 
             if (CurrentGameId is null)
             {
+                ThemeImageUrl = null;
                 DisposeVideoResource();
                 BackgroundImageSource = new BitmapImage(new Uri("ms-appx:///Assets/Image/UI_CutScene_1130320101A.png"));
                 return;
@@ -184,6 +184,7 @@ public sealed partial class AppBackground : UserControl
             {
                 if (BackgroundService.TryGetCustomBgFilePath(CurrentGameId, out string? path))
                 {
+                    ThemeImageUrl = null;
                     if (BackgroundService.FileIsSupportedVideo(path))
                     {
                         DisposeVideoResource();
@@ -199,16 +200,39 @@ public sealed partial class AppBackground : UserControl
             }
             catch { }
 
-            var timeoutToken = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, new CancellationTokenSource(1000).Token).Token;
+            bool shownLocalCache = false;
             try
             {
-                await UpdateGameBackgroundAsync(false, timeoutToken);
+                string? cachedPath = BackgroundService.GetLastAppBackgroundFile(CurrentGameId);
+                if (cachedPath is not null && !BackgroundService.FileIsSupportedVideo(cachedPath))
+                {
+                    await SetImageBackgroundAsync(cachedPath, cancellationToken);
+                    shownLocalCache = true;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch { }
+
+            if (shownLocalCache)
+            {
+                await UpdateGameBackgroundAsync(false, cancellationToken);
                 return;
             }
-            catch (OperationCanceledException) when (timeoutToken.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(1000);
+            try
+            {
+                await UpdateGameBackgroundAsync(false, timeoutCts.Token);
+                return;
+            }
+            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
                 string? path = BackgroundService.GetLastAppBackgroundFile(CurrentGameId);
-                if (path is not null)
+                if (path is not null && !BackgroundService.FileIsSupportedVideo(path))
                 {
                     await SetImageBackgroundAsync(path, cancellationToken);
                 }
@@ -240,17 +264,25 @@ public sealed partial class AppBackground : UserControl
             _logger.LogError(ex, "Update background image");
             try
             {
-                if (BackgroundService.GetFallbackBackgroundImage() is string path)
+                string? cachedPath = CurrentGameId is not null ? BackgroundService.GetLastAppBackgroundFile(CurrentGameId) : null;
+                if (cachedPath is not null && !BackgroundService.FileIsSupportedVideo(cachedPath))
                 {
+                    await SetImageBackgroundAsync(cachedPath, cancellationToken);
+                }
+                else if (BackgroundService.GetFallbackBackgroundImage() is string path)
+                {
+                    ThemeImageUrl = null;
                     await SetImageBackgroundAsync(path, cancellationToken);
                 }
                 else
                 {
+                    ThemeImageUrl = null;
                     BackgroundImageSource = new BitmapImage(new Uri("ms-appx:///Assets/Image/UI_CutScene_1130320101A.png"));
                 }
             }
             catch (Exception)
             {
+                ThemeImageUrl = null;
                 BackgroundImageSource = new BitmapImage(new Uri("ms-appx:///Assets/Image/UI_CutScene_1130320101A.png"));
             }
         }
@@ -288,10 +320,19 @@ public sealed partial class AppBackground : UserControl
         }
         else
         {
-            string? fallback = BackgroundService.GetFallbackBackgroundImage();
-            if (fallback is not null)
+            string? cachedPath = BackgroundService.GetLastAppBackgroundFile(CurrentGameId);
+            if (cachedPath is not null && !BackgroundService.FileIsSupportedVideo(cachedPath))
             {
-                await SetImageBackgroundAsync(fallback, cancellationToken);
+                await SetImageBackgroundAsync(cachedPath, cancellationToken);
+            }
+            else
+            {
+                ThemeImageUrl = null;
+                string? fallback = BackgroundService.GetFallbackBackgroundImage();
+                if (fallback is not null)
+                {
+                    await SetImageBackgroundAsync(fallback, cancellationToken);
+                }
             }
         }
         CurrentGameBackground = selected;
@@ -328,7 +369,6 @@ public sealed partial class AppBackground : UserControl
         {
             return;
         }
-        DisposeVideoResource();
         using var fs = File.OpenRead(file);
         var decoder = await BitmapDecoder.CreateAsync(fs.AsRandomAccessStream());
         using var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
@@ -339,6 +379,7 @@ public sealed partial class AppBackground : UserControl
             bitmapSource.Dispose();
             cancellationToken.ThrowIfCancellationRequested();
         }
+        DisposeVideoResource(clearBackgroundImage: false);
         BackgroundImageSource = bitmapSource;
 
         using BitmapBuffer bitmapBuffer = bitmap.LockBuffer(BitmapBufferAccessMode.Read);
@@ -627,8 +668,12 @@ public sealed partial class AppBackground : UserControl
     }
 
 
-    private void DisposeVideoResource()
+    private void DisposeVideoResource(bool clearBackgroundImage = true)
     {
+        if (_mediaPlayer is null && _videoSurface is null && _videoImageSource is null && !IsVideoPlaying)
+        {
+            return;
+        }
         _mediaPlayer?.MediaFailed -= MediaPlayer_MediaFailed;
         _mediaPlayer?.VideoFrameAvailable -= MediaPlayer_VideoFrameAvailable;
         _mediaPlayer?.Dispose();
@@ -639,7 +684,10 @@ public sealed partial class AppBackground : UserControl
         VP9Helper.UnregisterVP9Decoder(true);
         VP9Helper.UnregisterVorbisDecoder();
         IsVideoPlaying = false;
-        BackgroundImageSource = null;
+        if (clearBackgroundImage)
+        {
+            BackgroundImageSource = null;
+        }
     }
 
 

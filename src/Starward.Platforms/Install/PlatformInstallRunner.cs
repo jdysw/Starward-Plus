@@ -253,7 +253,7 @@ public sealed class PlatformInstallRunner
                     try { File.Delete(downloadPath); } catch { }
                 }
 
-                if (!string.IsNullOrWhiteSpace(item.Md5))
+                if (item.SourceRange is null && !string.IsNullOrWhiteSpace(item.Md5))
                 {
                     string actualMd5 = await ComputeMd5Async(destPath, cancellationToken).ConfigureAwait(false);
                     if (!string.Equals(actualMd5, item.Md5, StringComparison.OrdinalIgnoreCase))
@@ -341,6 +341,35 @@ public sealed class PlatformInstallRunner
         {
             try
             {
+                if (item.SourceRange is { } range)
+                {
+                    // A partial response must never be mistaken for the whole container
+                    // or overwrite a working file before its own checksum has passed.
+                    using var slice = new HttpRequestMessage(HttpMethod.Get, url);
+                    long end = checked(range.Offset + item.Size - 1);
+                    slice.Headers.Range = new RangeHeaderValue(range.Offset, end);
+                    using var result = await _httpClient.SendAsync(slice, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                    var received = result.Content.Headers.ContentRange;
+                    if (result.StatusCode != HttpStatusCode.PartialContent ||
+                        received?.From != range.Offset || received.To != end || received.Length != range.ContainerSize ||
+                        (result.Content.Headers.ContentLength is long length && length != item.Size))
+                        throw new InvalidDataException($"Invalid CDN range for {item.RelativePath}: {result.StatusCode} {received}");
+
+                    string temp = destPath + "." + Guid.NewGuid().ToString("N") + ".part";
+                    try
+                    {
+                        await StreamToFileAsync(result, temp, false, onBytesRead, cancellationToken).ConfigureAwait(false);
+                        if (!await IsFileValidAsync(temp, item.Size, item.Md5, cancellationToken).ConfigureAwait(false))
+                            throw new InvalidDataException($"Invalid package entry: {item.RelativePath}");
+                        cancellationToken.ThrowIfCancellationRequested();
+                        File.Move(temp, destPath, overwrite: true);
+                        return;
+                    }
+                    finally
+                    {
+                        File.Delete(temp);
+                    }
+                }
                 long existingLength = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
                 if (item.Size > 0 && existingLength > item.Size)
                 {
