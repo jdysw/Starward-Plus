@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Starward.Core;
 using Starward.Core.HoYoPlay;
 using Starward.Core.Passport;
+using Starward.Features.Platforms;
 using Starward.Features.RPC;
 using Starward.GameInstall;
 using System;
@@ -23,13 +24,16 @@ internal class GameInstallService
 
     private readonly HoYoPlayService _hoYoPlayService;
 
+    private readonly PlatformInstallTaskManager _platformInstallTaskManager;
+
     private readonly SemaphoreSlim _getProgressSemaphore = new(1, 1);
 
 
-    public GameInstallService(ILogger<GameInstallService> logger, HoYoPlayService hoYoPlayService)
+    public GameInstallService(ILogger<GameInstallService> logger, HoYoPlayService hoYoPlayService, PlatformInstallTaskManager platformInstallTaskManager)
     {
         _logger = logger;
         _hoYoPlayService = hoYoPlayService;
+        _platformInstallTaskManager = platformInstallTaskManager;
         _gameInstallerClient = RpcService.CreateRpcClient<GameInstaller.GameInstallerClient>();
     }
 
@@ -40,6 +44,10 @@ internal class GameInstallService
 
     public GameInstallProgress? GetGameInstallTask(GameId gameId)
     {
+        if (_platformInstallTaskManager.IsThirdPartyGame(gameId))
+        {
+            return _platformInstallTaskManager.GetTask(gameId);
+        }
         return _tasks.GetValueOrDefault(gameId);
     }
 
@@ -243,6 +251,10 @@ internal class GameInstallService
         {
             throw new ArgumentNullException($"LauncherConfig of game ({gameId}) is null");
         }
+        if (_platformInstallTaskManager.IsThirdPartyGame(gameId))
+        {
+            return await _platformInstallTaskManager.StartOrContinueAsync(operation, gameId, installPath, launcher);
+        }
         var request = new GameInstallRequestDTO
         {
             GameId = new GameIdDTO
@@ -291,6 +303,10 @@ internal class GameInstallService
 
     public async Task<GameInstallProgress> PauseTaskAsync(GameInstallProgress task)
     {
+        if (_platformInstallTaskManager.IsThirdPartyGame(task.GameId))
+        {
+            return _platformInstallTaskManager.PauseTask(task);
+        }
         if (RpcService.CheckRpcServerRunning())
         {
             await RpcService.EnsureRpcServerRunningAsync();
@@ -310,6 +326,10 @@ internal class GameInstallService
 
     public async Task<GameInstallProgress> ContinueTaskAsync(GameInstallProgress task)
     {
+        if (_platformInstallTaskManager.IsThirdPartyGame(task.GameId))
+        {
+            return (await _platformInstallTaskManager.StartOrContinueAsync(task.Operation, task.GameId, task.InstallPath, task.LauncherConfig)) ?? task;
+        }
         if (await RpcService.EnsureRpcServerRunningAsync())
         {
             _logger.LogInformation("Continue game install task: {gameId} {gameBiz}", task.GameId.Id, task.GameId.GameBiz);
@@ -323,6 +343,10 @@ internal class GameInstallService
 
     public async Task<GameInstallProgress> StopTaskAsync(GameInstallProgress task)
     {
+        if (_platformInstallTaskManager.IsThirdPartyGame(task.GameId))
+        {
+            return _platformInstallTaskManager.StopTask(task);
+        }
         if (RpcService.CheckRpcServerRunning())
         {
             await RpcService.EnsureRpcServerRunningAsync();

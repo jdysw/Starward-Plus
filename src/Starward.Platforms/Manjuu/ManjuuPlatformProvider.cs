@@ -36,6 +36,8 @@ public sealed class ManjuuPlatformProvider : IPlatformInstallableProvider
 
     public string ProviderId => "manjuu";
 
+    public bool RequiresAdministrator(GameId gameId) => true;
+
     public PlatformCapabilities Capabilities =>
         PlatformCapabilities.Launch
         | PlatformCapabilities.PlayTime

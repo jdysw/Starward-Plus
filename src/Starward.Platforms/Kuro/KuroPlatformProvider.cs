@@ -364,6 +364,56 @@ public sealed class KuroPlatformProvider : IPlatformInstallableProvider
             : null;
     }
 
+    public IReadOnlyDictionary<string, (long Size, string? Md5)>? TryReadLocalManifest(GameId gameId, string installPath)
+    {
+        if (!HandlesGame(gameId) || string.IsNullOrWhiteSpace(installPath))
+        {
+            return null;
+        }
+        string dlRoot = Path.Combine(installPath, "launcherDownload");
+        if (!Directory.Exists(dlRoot))
+        {
+            return null;
+        }
+        try
+        {
+            var latestOrigin = Directory.EnumerateFiles(dlRoot, "OriginResource.json", SearchOption.AllDirectories)
+                .Select(p => new FileInfo(p))
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .FirstOrDefault();
+            if (latestOrigin is null)
+            {
+                return null;
+            }
+            using var doc = JsonDocument.Parse(File.ReadAllText(latestOrigin.FullName));
+            if (!doc.RootElement.TryGetProperty("resource", out var resArr) || resArr.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+            var map = new Dictionary<string, (long Size, string? Md5)>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in resArr.EnumerateArray())
+            {
+                string? dest = item.TryGetProperty("dest", out var d) ? d.GetString()?.Trim() : null;
+                string? md5 = item.TryGetProperty("md5", out var m) ? m.GetString()?.Trim().ToLowerInvariant() : null;
+                long size = 0;
+                if (item.TryGetProperty("size", out var s))
+                {
+                    if (s.ValueKind == JsonValueKind.Number) s.TryGetInt64(out size);
+                    else if (s.ValueKind == JsonValueKind.String) long.TryParse(s.GetString(), out size);
+                }
+                if (!string.IsNullOrWhiteSpace(dest) && size >= 0)
+                {
+                    map[dest.Replace('\\', '/').TrimStart('/')] = (size, md5);
+                }
+            }
+            return map.Count > 0 ? map : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public Task<string?> ResolveLaunchExePathAsync(GameId gameId, string installPath, CancellationToken cancellationToken = default)
     {
         var profile = Profiles.FirstOrDefault(p => p.GameId == gameId);

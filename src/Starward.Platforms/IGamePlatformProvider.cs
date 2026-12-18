@@ -59,4 +59,11 @@ public interface IGamePlatformProvider
     /// Additional child process names (without .exe) to check when detecting whether a running game instance is active.
     /// </summary>
     IReadOnlyList<string> GetFallbackProcessNames(GameId gameId) => [];
+
+    /// <summary>
+    /// Whether launching this game requires administrator elevation (<c>runas</c>),
+    /// e.g. when the game bundles kernel-level anti-cheat (such as AntiCheatExpert)
+    /// while its executable manifest is <c>asInvoker</c>.
+    /// </summary>
+    bool RequiresAdministrator(GameId gameId) => false;
 }

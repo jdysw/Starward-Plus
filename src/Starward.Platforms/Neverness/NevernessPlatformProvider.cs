@@ -233,6 +233,52 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
         return await BuildClientPlanAsync(gameId, isPredownload: true, cancellationToken).ConfigureAwait(false);
     }
 
+    public IReadOnlyDictionary<string, (long Size, string? Md5)>? TryReadLocalManifest(GameId gameId, string installPath)
+    {
+        if (gameId != PlatformIds.NevernessCN || string.IsNullOrWhiteSpace(installPath))
+        {
+            return null;
+        }
+        string[] candidates =
+        [
+            Path.Combine(installPath, "NTELauncher", "UserData", "Patcher", "PatcherSDK", "ResList.xml"),
+            Path.Combine(installPath, "NTELauncher", "UserData", "Patcher", "hd", "PatcherSDK", "ResList.xml"),
+        ];
+        foreach (string path in candidates)
+        {
+            if (!File.Exists(path))
+            {
+                continue;
+            }
+            try
+            {
+                byte[] xmlBytes = DecodePatcherXml0(File.ReadAllBytes(path));
+                var doc = XDocument.Parse(Encoding.UTF8.GetString(xmlBytes));
+                var map = new Dictionary<string, (long Size, string? Md5)>(StringComparer.OrdinalIgnoreCase);
+                foreach (var el in doc.Descendants("Res"))
+                {
+                    string? filename = el.Attribute("filename")?.Value?.Trim();
+                    string? md5 = el.Attribute("md5")?.Value?.Trim().ToLowerInvariant();
+                    if (!string.IsNullOrWhiteSpace(filename)
+                        && long.TryParse(el.Attribute("filesize")?.Value?.Trim(), out long size)
+                        && size >= 0)
+                    {
+                        string normalized = filename.Replace('\\', '/').TrimStart('/');
+                        map[normalized] = (size, md5);
+                    }
+                }
+                if (map.Count > 0)
+                {
+                    return map;
+                }
+            }
+            catch
+            {
+            }
+        }
+        return null;
+    }
+
     private async Task<PlatformInstallPlan?> BuildClientPlanAsync(GameId gameId, bool isPredownload, CancellationToken cancellationToken)
     {
         var cfg = await FetchClientConfigXmlAsync(cancellationToken).ConfigureAwait(false);

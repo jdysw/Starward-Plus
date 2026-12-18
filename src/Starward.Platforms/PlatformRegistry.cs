@@ -168,4 +168,9 @@ public sealed class PlatformRegistry
     {
         return ResolveByGameId(gameId)?.GetFallbackProcessNames(gameId) ?? [];
     }
+
+    public bool RequiresAdministrator(GameId gameId)
+    {
+        return ResolveByGameId(gameId)?.RequiresAdministrator(gameId) ?? false;
+    }
 }

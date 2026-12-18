@@ -523,6 +523,10 @@ internal partial class GameLauncherService
                 if (File.Exists(e))
                 {
                     exe = e;
+                    if (_platformRegistry.RequiresAdministrator(gameId))
+                    {
+                        verb = "runas";
+                    }
                 }
             }
             bool thirdPartyTool = false;
@@ -550,7 +554,7 @@ internal partial class GameLauncherService
                     if (handled && !string.IsNullOrWhiteSpace(resolvedExe) && File.Exists(resolvedExe))
                     {
                         exe = resolvedExe;
-                        verb = "";
+                        verb = _platformRegistry.RequiresAdministrator(gameId) ? "runas" : "";
                     }
                 }
             }

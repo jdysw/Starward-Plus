@@ -98,6 +98,7 @@ public static partial class AppConfig
 
         sc.AddSingleton<ICustomGameStore, SqliteCustomGameStore>();
         sc.AddStarwardPlatforms();
+        sc.AddSingleton<PlatformInstallTaskManager>();
 
         sc.AddSingleton<HoYoPlayService>();
         sc.AddSingleton<HoYoPlayClient>();

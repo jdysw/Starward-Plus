@@ -46,6 +46,8 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
 
     public IReadOnlyList<string> GetFallbackProcessNames(GameId gameId) => ["SilverPalaceClient-Win64-Shipping"];
 
+    public bool RequiresAdministrator(GameId gameId) => true;
+
     public PlatformCapabilities Capabilities =>
         PlatformCapabilities.Launch
         | PlatformCapabilities.PlayTime

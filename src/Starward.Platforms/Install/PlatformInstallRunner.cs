@@ -17,6 +17,7 @@ public sealed class PlatformInstallRunner
 {
     public const string VersionMarkerFile = "starward-platform-version.json";
     public const string PredownloadMarkerFile = "starward-platform-predownload.json";
+    public const string ManifestCacheFile = "starward-platform-manifest.json";
 
     private readonly HttpClient _httpClient;
     private readonly ILogger<PlatformInstallRunner> _logger;
@@ -32,7 +33,9 @@ public sealed class PlatformInstallRunner
         string installDirectory,
         IProgress<PlatformInstallProgress>? progress = null,
         int maxConcurrency = 4,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool forceFullMd5Verify = false,
+        IReadOnlyDictionary<string, (long Size, string? Md5)>? baselineManifest = null)
     {
         if (string.IsNullOrWhiteSpace(installDirectory))
         {
@@ -54,14 +57,15 @@ public sealed class PlatformInstallRunner
             Directory.CreateDirectory(stagingDir);
         }
 
-        long totalBytes = plan.TotalBytes;
-        int totalFiles = plan.Items.Count;
-        long completedBytes = 0;
-        int completedFiles = 0;
+        string rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(effectiveRoot)) + Path.DirectorySeparatorChar;
         var speedWatch = Stopwatch.StartNew();
         long bytesSinceLastTick = 0;
         double currentSpeed = 0;
         long lastReportMs = 0;
+        long completedBytes = 0;
+        int completedFiles = 0;
+        long totalBytes = plan.TotalBytes;
+        int totalFiles = plan.Items.Count;
 
         void Report(PlatformInstallPhase phase, string text, bool force = false)
         {
@@ -82,44 +86,141 @@ public sealed class PlatformInstallRunner
                 text));
         }
 
-        Report(PlatformInstallPhase.Preparing, $"准备下载 {plan.GameName} v{plan.TargetVersion}（共 {totalFiles} 个文件）...", force: true);
+        Report(PlatformInstallPhase.Preparing, $"正在对比资源清单 {plan.GameName} v{plan.TargetVersion}...", force: true);
 
-        using var semaphore = new SemaphoreSlim(Math.Clamp(maxConcurrency, 1, 8));
+        // Build fast O(1) incremental diff map from cached manifest + provider baseline manifest
+        var knownManifest = new Dictionary<string, (long Size, string? Md5)>(StringComparer.OrdinalIgnoreCase);
+        if (!forceFullMd5Verify && plan.Mode == PlatformInstallMode.FileManifest && !plan.IsPredownload)
+        {
+            if (baselineManifest is not null)
+            {
+                foreach (var kv in baselineManifest)
+                {
+                    knownManifest[kv.Key.Replace('\\', '/').TrimStart('/')] = kv.Value;
+                }
+            }
+            if (ReadManifestCache(installDirectory) is { } cached)
+            {
+                foreach (var kv in cached)
+                {
+                    knownManifest[kv.Key] = (kv.Value.Size, kv.Value.Md5);
+                }
+            }
+        }
+
+        // Pre-resolve destinations & filter out O(1)-verified unchanged files
+        var itemsToProcess = new List<(PlatformDownloadItem Item, string DestPath)>(plan.Items.Count);
         var downloadedArchives = new List<string>();
         var archiveLock = new object();
 
-        var tasks = plan.Items.Select(async item =>
+        foreach (var item in plan.Items)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            string destPath = plan.Mode == PlatformInstallMode.ArchiveParts
+                ? Path.Combine(stagingDir, Path.GetFileName(item.RelativePath))
+                : Path.GetFullPath(Path.Combine(effectiveRoot, item.RelativePath.Replace('/', Path.DirectorySeparatorChar)));
+
+            if (!destPath.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"Unsafe target path: {item.RelativePath}");
+            }
+
+            string normalizedRel = item.RelativePath.Replace('\\', '/').TrimStart('/');
+            if (!forceFullMd5Verify
+                && plan.Mode == PlatformInstallMode.FileManifest
+                && !plan.IsPredownload
+                && knownManifest.TryGetValue(normalizedRel, out var prev)
+                && prev.Size == item.Size
+                && !string.IsNullOrWhiteSpace(item.Md5)
+                && string.Equals(prev.Md5, item.Md5, StringComparison.OrdinalIgnoreCase)
+                && File.Exists(destPath)
+                && new FileInfo(destPath).Length == item.Size)
+            {
+                // Unchanged in manifest & size matches on disk -> instant O(1) skip
+                continue;
+            }
+
+            itemsToProcess.Add((item, destPath));
+        }
+
+        // For repair or files without manifest history, run a parallel verify pass first so download bar shows ONLY bytes to download
+        var itemsToDownload = new List<(PlatformDownloadItem Item, string DestPath)>();
+        if (plan.Mode == PlatformInstallMode.FileManifest && itemsToProcess.Count > 0)
+        {
+            long verifyTotal = itemsToProcess.Sum(x => Math.Max(0, x.Item.Size));
+            totalBytes = verifyTotal;
+            totalFiles = itemsToProcess.Count;
+            completedBytes = 0;
+            completedFiles = 0;
+
+            var downloadBag = new System.Collections.Concurrent.ConcurrentBag<(PlatformDownloadItem Item, string DestPath)>();
+            int verifyWorkers = Math.Clamp(Environment.ProcessorCount, 4, 8);
+            using var verifySem = new SemaphoreSlim(verifyWorkers);
+            var verifyTasks = itemsToProcess.Select(async pair =>
+            {
+                await verifySem.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    if (await IsFileValidAsync(pair.DestPath, pair.Item.Size, pair.Item.Md5, cancellationToken).ConfigureAwait(false))
+                    {
+                        Interlocked.Add(ref completedBytes, Math.Max(0, pair.Item.Size));
+                        Interlocked.Increment(ref completedFiles);
+                        Report(PlatformInstallPhase.Verifying, $"已校验：{pair.Item.RelativePath}");
+                    }
+                    else
+                    {
+                        downloadBag.Add(pair);
+                    }
+                }
+                finally
+                {
+                    verifySem.Release();
+                }
+            });
+            await Task.WhenAll(verifyTasks).ConfigureAwait(false);
+            itemsToDownload.AddRange(downloadBag);
+        }
+        else
+        {
+            itemsToDownload.AddRange(itemsToProcess);
+        }
+
+        // Reset counters to show ONLY the real incremental download bytes
+        totalBytes = itemsToDownload.Sum(x => Math.Max(0, x.Item.Size));
+        totalFiles = itemsToDownload.Count;
+        completedBytes = 0;
+        completedFiles = 0;
+        bytesSinceLastTick = 0;
+        currentSpeed = 0;
+        lastReportMs = speedWatch.ElapsedMilliseconds;
+
+        if (totalFiles > 0)
+        {
+            Report(PlatformInstallPhase.Downloading, $"准备下载 {plan.GameName} v{plan.TargetVersion}（增量 {totalFiles} 个文件）...", force: true);
+        }
+
+        using var semaphore = new SemaphoreSlim(Math.Clamp(maxConcurrency, 1, 8));
+
+        var tasks = itemsToDownload.Select(async pair =>
+        {
+            var (item, destPath) = pair;
             await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                string destPath = plan.Mode == PlatformInstallMode.ArchiveParts
-                    ? Path.Combine(stagingDir, Path.GetFileName(item.RelativePath))
-                    : Path.GetFullPath(Path.Combine(effectiveRoot, item.RelativePath.Replace('/', Path.DirectorySeparatorChar)));
-
-                // Prevent path traversal outside target root
-                string rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(effectiveRoot)) + Path.DirectorySeparatorChar;
-                if (!destPath.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new InvalidDataException($"Unsafe target path: {item.RelativePath}");
-                }
-
                 string? parentDir = Path.GetDirectoryName(destPath);
                 if (!string.IsNullOrWhiteSpace(parentDir))
                 {
                     Directory.CreateDirectory(parentDir);
                 }
 
-                // Skip if file already exists and matches size & MD5
-                if (await IsFileValidAsync(destPath, item.Size, item.Md5, cancellationToken).ConfigureAwait(false))
+                // Skip if archive part already exists and matches size & MD5
+                if (plan.Mode == PlatformInstallMode.ArchiveParts
+                    && await IsFileValidAsync(destPath, item.Size, item.Md5, cancellationToken).ConfigureAwait(false))
                 {
                     Interlocked.Add(ref completedBytes, Math.Max(0, item.Size));
                     Interlocked.Increment(ref completedFiles);
                     Report(PlatformInstallPhase.Verifying, $"已校验跳过：{item.RelativePath}");
-                    if (plan.Mode == PlatformInstallMode.ArchiveParts)
-                    {
-                        lock (archiveLock) downloadedArchives.Add(destPath);
-                    }
+                    lock (archiveLock) downloadedArchives.Add(destPath);
                     return;
                 }
 
@@ -204,6 +305,10 @@ public sealed class PlatformInstallRunner
         else
         {
             await WriteVersionMarkerAsync(installDirectory, plan.GameId.Id, plan.TargetVersion, cancellationToken).ConfigureAwait(false);
+            if (plan.Mode == PlatformInstallMode.FileManifest)
+            {
+                await WriteManifestCacheAsync(installDirectory, plan.Items, cancellationToken).ConfigureAwait(false);
+            }
             try
             {
                 string preMarker = Path.Combine(installDirectory, PredownloadMarkerFile);
@@ -333,10 +438,45 @@ public sealed class PlatformInstallRunner
 
     private static async Task<string> ComputeMd5Async(string path, CancellationToken cancellationToken)
     {
-        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, useAsync: true);
+        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
         byte[] hash = await MD5.HashDataAsync(fs, cancellationToken).ConfigureAwait(false);
         return Convert.ToHexStringLower(hash);
     }
+
+    private static async Task WriteManifestCacheAsync(string installDir, IReadOnlyList<PlatformDownloadItem> items, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var map = new Dictionary<string, ManifestCacheEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in items)
+            {
+                string key = item.RelativePath.Replace('\\', '/').TrimStart('/');
+                map[key] = new ManifestCacheEntry(item.Size, item.Md5);
+            }
+            string path = Path.Combine(installDir, ManifestCacheFile);
+            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(map), cancellationToken).ConfigureAwait(false);
+        }
+        catch { }
+    }
+
+    private static Dictionary<string, ManifestCacheEntry>? ReadManifestCache(string installDir)
+    {
+        string path = Path.Combine(installDir, ManifestCacheFile);
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+        try
+        {
+            return JsonSerializer.Deserialize<Dictionary<string, ManifestCacheEntry>>(File.ReadAllText(path));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private sealed record ManifestCacheEntry(long Size, string? Md5);
 
     public static async Task WriteVersionMarkerAsync(string installDir, string gameId, string version, CancellationToken cancellationToken = default)
     {

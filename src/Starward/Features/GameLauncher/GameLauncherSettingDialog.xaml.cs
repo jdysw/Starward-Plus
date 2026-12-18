@@ -11,7 +11,6 @@ using Starward.Features.Background;
 using Starward.Features.GameInstall;
 using Starward.Features.GameSelector;
 using Starward.Features.GameSetting;
-using Starward.Features.Platforms;
 using Starward.GameInstall;
 using Starward.GameInstall.HotUpdate;
 using Starward.Helpers;
@@ -342,19 +341,6 @@ public sealed partial class GameLauncherSettingDialog : ContentDialogBase
         {
             if (!Directory.Exists(InstallPath))
             {
-                return;
-            }
-            var platformRegistry = AppConfig.GetService<PlatformRegistry>();
-            if (platformRegistry.IsThirdPartyGame(CurrentGameId))
-            {
-                var xamlRoot = this.XamlRoot;
-                Close();
-                await new PlatformInstallDialog
-                {
-                    CurrentGameId = CurrentGameId,
-                    InitialInstallPath = InstallPath,
-                    XamlRoot = xamlRoot,
-                }.ShowAsync();
                 return;
             }
             GameInstallProgress? task = await _gameInstallService.StartRepairAsync(CurrentGameId, InstallPath, UnloadCancellationToken);

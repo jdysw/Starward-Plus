@@ -43,4 +43,11 @@ public interface IPlatformInstallableProvider : IGamePlatformProvider
 
     Task<PlatformInstallPlan?> BuildPredownloadPlanAsync(GameId gameId, string? localVersion = null, CancellationToken cancellationToken = default)
         => Task.FromResult<PlatformInstallPlan?>(null);
+
+    /// <summary>
+    /// Optional provider-specific local manifest reader (e.g. official launcher's cached ResList)
+    /// used to skip unchanged files in O(1) during incremental updates without re-hashing tens of GBs.
+    /// </summary>
+    IReadOnlyDictionary<string, (long Size, string? Md5)>? TryReadLocalManifest(GameId gameId, string installPath)
+        => null;
 }
