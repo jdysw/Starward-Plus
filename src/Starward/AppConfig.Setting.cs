@@ -30,6 +30,24 @@ public static partial class AppConfig
         set => SetValue(value);
     }
 
+    /// <summary>
+    /// 默认启用 GitHub 代理加速更新检查与安装包下载
+    /// </summary>
+    public static bool EnableGitHubProxy
+    {
+        get => GetValue(true);
+        set => SetValue(value);
+    }
+
+    /// <summary>
+    /// 自定义 GitHub 代理地址（留空使用内置默认代理并自动回退）
+    /// </summary>
+    public static string? GitHubProxyUrl
+    {
+        get => GetValue<string>();
+        set => SetValue(value);
+    }
+
     public static string? IgnoreVersion
     {
         get => GetValue<string>();

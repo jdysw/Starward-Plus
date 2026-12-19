@@ -1,0 +1,14 @@
+{
+  "version": "0.19.6.4",
+  "tag": "v0.19.6.4",
+  "architecture": "X64",
+  "install_type": "Portable",
+  "build_time": "2026-12-18T22:13:00Z",
+  "prerelease": false,
+  "disable_auto_update": false,
+  "release_url": "https://github.com/jdysw/Starward-Plus",
+  "package_url": "https://github.com/jdysw/Starward-Plus/releases/download/v0.19.6.4/StarwardPlus-0.19.6.4-win-x64.zip",
+  "package_size": 0,
+  "package_hash": "1a6462c62603b4b472abd83a35e5853222a8e6710d7fb37fccd8e5df24cb1569",
+  "release_notes": "## Starward+ v0.19.6.4\n\n- 支持异环国服原生登录与白银之城直启，修复异环资源更新并优化背景和公告加载。"
+}

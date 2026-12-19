@@ -120,7 +120,12 @@ public sealed partial class UpdateWindow : WindowBase
 
     private void RootGrid_Loaded(object sender, RoutedEventArgs e)
     {
-        if (NewVersion?.DisableAutoUpdate ?? false)
+        if (AppConfig.IsScoopManaged)
+        {
+            IsUpdateNowEnabled = false;
+            ErrorMessage = "当前为 Scoop 托管安装，请运行 scoop update starward-plus 更新。";
+        }
+        else if (NewVersion?.DisableAutoUpdate ?? false)
         {
             IsUpdateNowEnabled = false;
             ErrorMessage = Lang.UpdatePage_YouNeedToManuallyDownloadTheNewVersionPackage;
@@ -164,10 +169,15 @@ public sealed partial class UpdateWindow : WindowBase
         {
             if (sender is FrameworkElement fe && NewVersion != null)
             {
+                string releaseTag = string.IsNullOrWhiteSpace(NewVersion.Tag) ? $"v{NewVersion.Version}" : NewVersion.Tag;
                 var url = fe.Tag switch
                 {
-                    "release" => $"https://github.com/Scighost/Starward/releases/tag/{NewVersion.Version}",
-                    "package" => NewVersion.PackageUrl,
+                    "release" => string.IsNullOrWhiteSpace(NewVersion.ReleaseUrl)
+                        ? $"https://github.com/{ReleaseClient.GithubOwner}/{ReleaseClient.GithubRepo}/releases/tag/{releaseTag}"
+                        : NewVersion.ReleaseUrl,
+                    "package" => string.IsNullOrWhiteSpace(NewVersion.PackageUrl)
+                        ? null
+                        : GitHubProxyHelper.GetPreferredUrl(NewVersion.PackageUrl, AppConfig.EnableGitHubProxy, AppConfig.GitHubProxyUrl),
                     _ => null,
                 };
                 _logger.LogInformation("Open url: {url}", url);
@@ -426,7 +436,20 @@ public sealed partial class UpdateWindow : WindowBase
     {
         try
         {
-            string? launcher = AppConfig.StarwardPortableLauncherExecutePath;
+            if (!string.IsNullOrWhiteSpace(_updateService.PendingApplyScriptPath) && File.Exists(_updateService.PendingApplyScriptPath))
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{_updateService.PendingApplyScriptPath}\"",
+                    WorkingDirectory = Path.GetDirectoryName(_updateService.PendingApplyScriptPath),
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                });
+                Environment.Exit(0);
+                return;
+            }
+            string? launcher = AppConfig.StarwardPortableLauncherExecutePath ?? Environment.ProcessPath;
             if (File.Exists(launcher))
             {
                 Process.Start(new ProcessStartInfo
@@ -530,8 +553,11 @@ public sealed partial class UpdateWindow : WindowBase
         catch (Exception ex) when (ex is HttpRequestException or SocketException or IOException)
         {
             _logger.LogError(ex, "Load recent update content");
-            string tag = NewVersion?.Version ?? AppConfig.AppVersion;
-            webview.Source = new Uri($"https://github.com/Scighost/Starward/releases/tag/{tag}");
+            string tag = NewVersion?.Tag ?? $"v{NewVersion?.Version ?? AppConfig.AppVersion}";
+            string fallbackUrl = string.IsNullOrWhiteSpace(NewVersion?.ReleaseUrl)
+                ? $"https://github.com/{ReleaseClient.GithubOwner}/{ReleaseClient.GithubRepo}/releases/tag/{tag}"
+                : NewVersion.ReleaseUrl;
+            webview.Source = new Uri(fallbackUrl);
             webview.Visibility = Visibility.Visible;
             StackPanel_Loading.Visibility = Visibility.Collapsed;
             StackPanel_Error.Visibility = Visibility.Collapsed;
@@ -550,6 +576,10 @@ public sealed partial class UpdateWindow : WindowBase
 
     private async Task<string> GetReleaseContentMarkdownAsync()
     {
+        if (!string.IsNullOrWhiteSpace(NewVersion?.ReleaseNotes))
+        {
+            return NewVersion.ReleaseNotes;
+        }
         bool showPrerelease = false;
         NuGetVersion? startVersion, endVersion;
         if (NewVersion is null)
@@ -652,7 +682,16 @@ public sealed partial class UpdateWindow : WindowBase
 
     private async Task<string> RenderMarkdownAsync(string markdown)
     {
-        string html = await _releaseClient.RenderGithubMarkdownAsync(markdown);
+        string html;
+        try
+        {
+            html = await _releaseClient.RenderGithubMarkdownAsync(markdown);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "RenderGithubMarkdownAsync failed, falling back to local markdown rendering.");
+            html = RenderSimpleMarkdownFallback(markdown);
+        }
         var cssFile = Path.Combine(AppContext.BaseDirectory, @"Assets\Web\github-markdown.css");
         string? css = null;
         if (File.Exists(cssFile))
@@ -716,6 +755,85 @@ public sealed partial class UpdateWindow : WindowBase
             </body>
             </html>
             """;
+    }
+
+
+
+    private static string RenderSimpleMarkdownFallback(string markdown)
+    {
+        var sb = new StringBuilder();
+        bool inCodeBlock = false;
+        bool inList = false;
+        foreach (string rawLine in (markdown ?? string.Empty).Replace("\r\n", "\n").Split('\n'))
+        {
+            string line = rawLine;
+            if (line.TrimStart().StartsWith("```"))
+            {
+                if (inList)
+                {
+                    sb.AppendLine("</ul>");
+                    inList = false;
+                }
+                sb.AppendLine(inCodeBlock ? "</code></pre>" : "<pre><code>");
+                inCodeBlock = !inCodeBlock;
+                continue;
+            }
+            if (inCodeBlock)
+            {
+                sb.AppendLine(System.Net.WebUtility.HtmlEncode(line));
+                continue;
+            }
+            string trimmed = line.Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                if (inList)
+                {
+                    sb.AppendLine("</ul>");
+                    inList = false;
+                }
+                continue;
+            }
+            if (trimmed.StartsWith("- ") || trimmed.StartsWith("* "))
+            {
+                if (!inList)
+                {
+                    sb.AppendLine("<ul>");
+                    inList = true;
+                }
+                sb.Append("<li>").Append(System.Net.WebUtility.HtmlEncode(trimmed[2..])).AppendLine("</li>");
+                continue;
+            }
+            if (inList)
+            {
+                sb.AppendLine("</ul>");
+                inList = false;
+            }
+            if (trimmed.StartsWith("### "))
+            {
+                sb.Append("<h3>").Append(System.Net.WebUtility.HtmlEncode(trimmed[4..])).AppendLine("</h3>");
+            }
+            else if (trimmed.StartsWith("## "))
+            {
+                sb.Append("<h2>").Append(System.Net.WebUtility.HtmlEncode(trimmed[3..])).AppendLine("</h2>");
+            }
+            else if (trimmed.StartsWith("# "))
+            {
+                sb.Append("<h1>").Append(System.Net.WebUtility.HtmlEncode(trimmed[2..])).AppendLine("</h1>");
+            }
+            else
+            {
+                sb.Append("<p>").Append(System.Net.WebUtility.HtmlEncode(trimmed)).AppendLine("</p>");
+            }
+        }
+        if (inList)
+        {
+            sb.AppendLine("</ul>");
+        }
+        if (inCodeBlock)
+        {
+            sb.AppendLine("</code></pre>");
+        }
+        return sb.ToString();
     }
 
 
