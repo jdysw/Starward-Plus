@@ -7,6 +7,7 @@ using Starward.Helpers;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.IO;
 using System.IO.Hashing;
 using System.Linq;
@@ -45,11 +46,29 @@ public sealed partial class LauncherConfigSettingDialog : ContentDialogBase
     {
         try
         {
+            foreach (var oldItem in LauncherConfigs)
+            {
+                oldItem.PropertyChanged -= LauncherConfig_PropertyChanged;
+            }
             var list = LauncherConfigModel.GetEditable();
+            foreach (var item in list)
+            {
+                item.PropertyChanged += LauncherConfig_PropertyChanged;
+            }
             list.Add(new() { IsAddButton = true });
             LauncherConfigs = new(list);
+            SaveEnabledLauncherCommand.NotifyCanExecuteChanged();
         }
         catch { }
+    }
+
+
+    private void LauncherConfig_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(LauncherConfigModel.IsSelected))
+        {
+            SaveEnabledLauncherCommand.NotifyCanExecuteChanged();
+        }
     }
 
 
@@ -81,13 +100,23 @@ public sealed partial class LauncherConfigSettingDialog : ContentDialogBase
 
 
 
-    [RelayCommand]
+    private bool CanSaveEnabledLauncher()
+    {
+        return LauncherConfigs.Any(x => !x.IsAddButton && x.IsSelected);
+    }
+
+
+    [RelayCommand(CanExecute = nameof(CanSaveEnabledLauncher))]
     private void SaveEnabledLauncher()
     {
         try
         {
-            string text = string.Join(',', LauncherConfigs.Where(x => x.IsSelected).Select(x => x.Id));
-            AppConfig.EnabledLauncherIds = text;
+            var selectedIds = LauncherConfigs.Where(x => !x.IsAddButton && x.IsSelected).Select(x => x.Id).ToList();
+            if (selectedIds.Count == 0)
+            {
+                return;
+            }
+            AppConfig.EnabledLauncherIds = string.Join(',', selectedIds);
             EnabledLauncherChanged = true;
             Close();
         }

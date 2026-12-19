@@ -26,7 +26,7 @@ public sealed class PlatformRegistry
     {
         return new PlatformLauncherDescriptor(
             PlatformIds.LauncherMultiPlatform,
-            "多平台游戏",
+            "其他游戏",
             Core.ServerRegion.miHoYo,
             "ms-appx:///Assets/Image/IconChallengeStarStarward.png",
             "ms-appx:///Assets/Image/Transparent.png",

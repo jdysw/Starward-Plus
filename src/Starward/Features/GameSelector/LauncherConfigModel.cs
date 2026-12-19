@@ -2,6 +2,7 @@
 using Starward.Core;
 using Starward.Core.HoYoPlay;
 using Starward.Platforms;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -153,10 +154,10 @@ public partial class LauncherConfigModel : ObservableObject
             var all = GetAll();
             if (!string.IsNullOrWhiteSpace(enabled))
             {
-                string[] splits = enabled.Split(',');
+                string[] splits = enabled.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                 foreach (var item in splits)
                 {
-                    if (all.FirstOrDefault(x => x.Id == item) is LauncherConfigModel model)
+                    if (all.FirstOrDefault(x => x.Id == item) is LauncherConfigModel model && !list.Contains(model))
                     {
                         list.Add(model);
                     }
@@ -181,9 +182,12 @@ public partial class LauncherConfigModel : ObservableObject
         string? enabled = AppConfig.EnabledLauncherIds;
         if (!string.IsNullOrWhiteSpace(enabled))
         {
+            HashSet<string> enabledSet = enabled
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToHashSet();
             foreach (var item in all)
             {
-                if (enabled.Contains(item.Id))
+                if (enabledSet.Contains(item.Id))
                 {
                     item.IsSelected = true;
                 }
@@ -191,8 +195,14 @@ public partial class LauncherConfigModel : ObservableObject
         }
         if (all.Count(x => x.IsSelected) is 0)
         {
-            all[0].IsSelected = true;
-            all[1].IsSelected = true;
+            HashSet<string> defaultIds = GetDefault().Select(x => x.Id).ToHashSet();
+            foreach (var item in all)
+            {
+                if (defaultIds.Contains(item.Id))
+                {
+                    item.IsSelected = true;
+                }
+            }
         }
         return all;
     }

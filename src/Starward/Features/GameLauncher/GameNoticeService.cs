@@ -2,7 +2,9 @@
 using Microsoft.Win32;
 using Starward.Core;
 using Starward.Core.GameNotice;
+using Starward.Core.HoYoPlay;
 using Starward.Features.GameRecord;
+using Starward.GameInstall;
 using System.Globalization;
 using System.Text;
 using System.Threading;
@@ -39,14 +41,44 @@ internal class GameNoticeService
 
 
 
-    public async Task<bool> IsNoticeAlertAsync(GameBiz gameBiz, CancellationToken cancellationToken = default)
+    public async Task<bool> IsNoticeAlertAsync(GameBiz gameBiz, GameId? gameId = null, CancellationToken cancellationToken = default)
     {
+        if (PlatformGameNoticeHelper.IsSupportedThirdPartyGame(gameBiz))
+        {
+            if (gameId is null)
+            {
+                return false;
+            }
+            var content = await GetThirdPartyGameContentAsync(gameId, forceRefresh: false, cancellationToken);
+            return PlatformGameNoticeHelper.HasUnreadNotice(gameBiz, content);
+        }
         long uid = GetLastUid(gameBiz);
         if (uid is 0)
         {
             return false;
         }
         return await _gameNoticeClient.IsNoticeAlertAsync(gameBiz, uid, CultureInfo.CurrentUICulture.Name, cancellationToken);
+    }
+
+
+    public async Task<GameContent?> GetThirdPartyGameContentAsync(GameId gameId, bool forceRefresh = false, CancellationToken cancellationToken = default)
+    {
+        var hoYoPlayService = AppConfig.GetService<HoYoPlayService>();
+        if (!forceRefresh)
+        {
+            var cached = hoYoPlayService.GetCachedGameContent(gameId);
+            if (cached is not null && (cached.Posts?.Count > 0 || cached.Banners?.Count > 0))
+            {
+                return cached;
+            }
+        }
+        return await hoYoPlayService.GetGameContentAsync(gameId, cancellationToken);
+    }
+
+
+    public void MarkThirdPartyNoticeRead(GameBiz gameBiz, GameContent? content)
+    {
+        PlatformGameNoticeHelper.MarkNoticeRead(gameBiz, content, _logger);
     }
 
 

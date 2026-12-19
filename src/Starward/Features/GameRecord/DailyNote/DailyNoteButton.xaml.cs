@@ -10,10 +10,13 @@ using Starward.Core.GameRecord.Genshin.DailyNote;
 using Starward.Core.GameRecord.StarRail.DailyNote;
 using Starward.Core.GameRecord.ZZZ.DailyNote;
 using Starward.Core.HoYoPlay;
+using Starward.Features.Gacha;
 using Starward.Features.GameRecord.BH3;
 using Starward.Features.GameRecord.Genshin;
 using Starward.Features.GameRecord.StarRail;
 using Starward.Features.GameRecord.ZZZ;
+using Starward.Helpers;
+using Starward.Platforms.DailyNote;
 using System;
 using System.Threading.Tasks;
 
@@ -36,6 +39,16 @@ public sealed partial class DailyNoteButton : UserControl
     private readonly GameRecordZZZService _gameRecordZZZService = AppConfig.GetService<GameRecordZZZService>();
 
     private readonly GameRecordRoleService _gameRecordRoleService = AppConfig.GetService<GameRecordRoleService>();
+
+    private readonly PlatformDailyNoteRegistry _platformDailyNoteRegistry = AppConfig.GetService<PlatformDailyNoteRegistry>();
+
+    private PlatformDailyNoteData? _platformDailyNote;
+
+    private bool _isPlatformLoading;
+
+    private bool _isPlatformCheckingIn;
+
+    private string? _platformCheckInMessage;
 
 
     public DailyNoteButton()
@@ -110,6 +123,8 @@ public sealed partial class DailyNoteButton : UserControl
         GenshinDailyNote = null!;
         StarRailDailyNote = null!;
         ZZZDailyNote = null!;
+        _platformDailyNote = null;
+        _platformCheckInMessage = null;
     }
 
 
@@ -124,6 +139,12 @@ public sealed partial class DailyNoteButton : UserControl
                 forceUpdate = true;
             }
             GameBiz gameBiz = CurrentGameId.GameBiz;
+            var thirdPartyProvider = _platformDailyNoteRegistry.GetProvider(gameBiz);
+            if (thirdPartyProvider is not null)
+            {
+                await RefreshThirdPartyDailyNoteAsync(thirdPartyProvider, gameBiz);
+                return;
+            }
             GameRecordRole = GameRecordRoleService.GetLastSelectGameRecordRoleOrTheFirstOne(gameBiz);
             if (GameRecordRole is not null)
             {
@@ -155,6 +176,134 @@ public sealed partial class DailyNoteButton : UserControl
                 ErrorMessage = $"Error Code: {ex.Message}";
             }
             _logger.LogError(ex, "Refresh daily note failed (Biz: {GameBiz}, Server: {GameServer}, Uid: {Uid})", CurrentGameId?.GameBiz, GameRecordRole?.Region, GameRecordRole?.Uid);
+        }
+    }
+
+
+    private async Task RefreshThirdPartyDailyNoteAsync(IPlatformDailyNoteProvider provider, GameBiz gameBiz)
+    {
+        this.Visibility = Visibility.Visible;
+        Button_DailyNote.Content = PlatformDailyNoteFlyoutHelper.CreateButtonIcon();
+        ToolTipService.SetToolTip(Button_DailyNote, "实时便笺与每日签到");
+
+        var descriptor = provider.GetLoginAccount(gameBiz);
+        string? savedToken = PlatformAccountStore.GetToken(descriptor.PublisherKey);
+        if (string.IsNullOrWhiteSpace(savedToken))
+        {
+            _platformDailyNote = null;
+            ErrorMessage = null;
+            _isPlatformLoading = false;
+            RebuildThirdPartyFlyout(provider, gameBiz);
+            return;
+        }
+
+        _isPlatformLoading = true;
+        ErrorMessage = null;
+        RebuildThirdPartyFlyout(provider, gameBiz);
+        try
+        {
+            _platformDailyNote = await provider.GetDailyNoteAsync(gameBiz, savedToken);
+            ErrorMessage = null;
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = ex.Message;
+            _logger.LogWarning(ex, "Refresh third-party daily note failed ({GameBiz})", gameBiz);
+        }
+        finally
+        {
+            _isPlatformLoading = false;
+            RebuildThirdPartyFlyout(provider, gameBiz);
+        }
+    }
+
+
+    private void RebuildThirdPartyFlyout(IPlatformDailyNoteProvider provider, GameBiz gameBiz)
+    {
+        var descriptor = provider.GetLoginAccount(gameBiz);
+        Button_DailyNote.Flyout = PlatformDailyNoteFlyoutHelper.CreateFlyout(
+            descriptor,
+            _platformDailyNote,
+            _isPlatformLoading,
+            ErrorMessage,
+            _platformCheckInMessage,
+            _isPlatformCheckingIn,
+            onRefreshAsync: () => RefreshThirdPartyDailyNoteAsync(provider, gameBiz),
+            onLoginAsync: () => LoginThirdPartyAccountAsync(provider, gameBiz),
+            onLogoutAsync: () => LogoutThirdPartyAccountAsync(provider, gameBiz),
+            onCheckInAsync: () => ExecuteThirdPartyCheckInAsync(provider, gameBiz));
+    }
+
+
+    private async Task LoginThirdPartyAccountAsync(IPlatformDailyNoteProvider provider, GameBiz gameBiz)
+    {
+        try
+        {
+            Button_DailyNote.Flyout?.Hide();
+            var descriptor = provider.GetLoginAccount(gameBiz);
+            var loginWindow = new PlatformWebLoginWindow(descriptor)
+            {
+                ParentWindowHandle = XamlRoot?.GetWindowHandle() ?? nint.Zero,
+            };
+            var result = await loginWindow.LoginAsync();
+            if (result is not null)
+            {
+                PlatformAccountStore.SaveToken(descriptor.PublisherKey, result.Value.Channel, result.Value.TokenPayload);
+                _platformCheckInMessage = null;
+                await RefreshThirdPartyDailyNoteAsync(provider, gameBiz);
+            }
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = ex.Message;
+            _logger.LogError(ex, "Third-party daily note login failed ({GameBiz})", gameBiz);
+            RebuildThirdPartyFlyout(provider, gameBiz);
+        }
+    }
+
+
+    private Task LogoutThirdPartyAccountAsync(IPlatformDailyNoteProvider provider, GameBiz gameBiz)
+    {
+        var descriptor = provider.GetLoginAccount(gameBiz);
+        PlatformAccountStore.DeleteToken(descriptor.PublisherKey);
+        _platformDailyNote = null;
+        _platformCheckInMessage = null;
+        ErrorMessage = null;
+        RebuildThirdPartyFlyout(provider, gameBiz);
+        return Task.CompletedTask;
+    }
+
+
+    private async Task ExecuteThirdPartyCheckInAsync(IPlatformDailyNoteProvider provider, GameBiz gameBiz)
+    {
+        var descriptor = provider.GetLoginAccount(gameBiz);
+        string? savedToken = PlatformAccountStore.GetToken(descriptor.PublisherKey);
+        if (string.IsNullOrWhiteSpace(savedToken))
+        {
+            await LoginThirdPartyAccountAsync(provider, gameBiz);
+            return;
+        }
+        _isPlatformCheckingIn = true;
+        _platformCheckInMessage = null;
+        RebuildThirdPartyFlyout(provider, gameBiz);
+        try
+        {
+            var result = await provider.CheckInAsync(gameBiz, savedToken, _platformDailyNote);
+            _platformCheckInMessage = result.Message;
+            if (result.Success && _platformDailyNote is not null)
+            {
+                _platformDailyNote.HasCheckedInToday = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _platformCheckInMessage = $"签到失败：{ex.Message}";
+            _logger.LogWarning(ex, "Third-party daily check-in failed ({GameBiz})", gameBiz);
+        }
+        finally
+        {
+            _isPlatformCheckingIn = false;
+            RebuildThirdPartyFlyout(provider, gameBiz);
         }
     }
 

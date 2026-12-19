@@ -105,7 +105,12 @@ public partial class App : Application
 
         if (Environment.GetCommandLineArgs().Contains("--hide"))
         {
-            m_SystemTrayWindow = new SystemTrayWindow();
+            EnsureSystemTray();
+            if (!CanHideToTray)
+            {
+                EnsureMainWindow();
+                m_MainWindow.Minimize();
+            }
         }
         else
         {
@@ -135,8 +140,13 @@ public partial class App : Application
 
     public void EnsureSystemTray()
     {
-        m_SystemTrayWindow ??= new SystemTrayWindow();
+        if (m_SystemTrayWindow is null && SystemTrayWindow.HasNotificationArea())
+        {
+            m_SystemTrayWindow = new SystemTrayWindow();
+        }
     }
+
+    internal bool CanHideToTray => m_SystemTrayWindow?.IsTrayAvailable == true;
 
 
 

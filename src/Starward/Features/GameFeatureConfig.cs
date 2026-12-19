@@ -4,6 +4,9 @@ using Starward.Features.GameLauncher;
 using Starward.Features.GameRecord;
 using Starward.Features.Screenshot;
 using Starward.Features.SelfQuery;
+using Starward.Platforms.DailyNote;
+using Starward.Platforms.Gacha;
+using Starward.Platforms.GameRecord;
 using System.Collections.Generic;
 
 namespace Starward.Features;
@@ -58,9 +61,33 @@ internal partial class GameFeatureConfig
             GameId.nap_global => nap_global,
             GameId.nap_bili => nap_bilibili,
             GameId.hyg_cn or GameId.hyg_global => hyg,
-            _ => Default,
+            _ => ResolveThirdPartyConfig(gameId),
         };
         return config;
+    }
+
+    private static GameFeatureConfig ResolveThirdPartyConfig(GameId gameId)
+    {
+        try
+        {
+            bool hasGacha = AppConfig.GetService<PlatformGachaRegistry>().Supports(gameId.GameBiz);
+            bool hasDailyNote = AppConfig.GetService<PlatformDailyNoteRegistry>().Supports(gameId.GameBiz);
+            bool hasGameRecord = AppConfig.GetService<PlatformGameRecordRegistry>().Supports(gameId.GameBiz);
+            if (hasGacha && hasDailyNote && hasGameRecord)
+            {
+                return ThirdPartyFull;
+            }
+            if (hasGacha && hasDailyNote)
+            {
+                return ThirdPartyWithGachaAndDailyNote;
+            }
+            if (hasGacha)
+            {
+                return ThirdPartyWithGacha;
+            }
+        }
+        catch { }
+        return Default;
     }
 
 
@@ -70,6 +97,29 @@ internal partial class GameFeatureConfig
     private static readonly GameFeatureConfig Default = new()
     {
         SupportedPages = [nameof(GameLauncherPage), nameof(ScreenshotPage)]
+    };
+
+
+    private static readonly GameFeatureConfig ThirdPartyWithGacha = new()
+    {
+        SupportedPages = [nameof(GameLauncherPage), nameof(ScreenshotPage), nameof(GachaLogPage)],
+        InGameNoticesWindow = true,
+    };
+
+
+    private static readonly GameFeatureConfig ThirdPartyWithGachaAndDailyNote = new()
+    {
+        SupportedPages = [nameof(GameLauncherPage), nameof(ScreenshotPage), nameof(GachaLogPage)],
+        InGameNoticesWindow = true,
+        SupportDailyNote = true,
+    };
+
+
+    private static readonly GameFeatureConfig ThirdPartyFull = new()
+    {
+        SupportedPages = [nameof(GameLauncherPage), nameof(ScreenshotPage), nameof(GachaLogPage), nameof(GameRecordPage)],
+        InGameNoticesWindow = true,
+        SupportDailyNote = true,
     };
 
 

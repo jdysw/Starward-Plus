@@ -249,7 +249,7 @@ public sealed partial class GameBannerAndPost : UserControl
             }
             else
             {
-                bool alert = await _gameNoticeService.IsNoticeAlertAsync(CurrentGameId.GameBiz);
+                bool alert = await _gameNoticeService.IsNoticeAlertAsync(CurrentGameId.GameBiz, CurrentGameId, cancellationToken);
                 if (!cancellationToken.IsCancellationRequested)
                 {
                     IsGameNoticesAlert = alert;
@@ -354,6 +354,7 @@ public sealed partial class GameBannerAndPost : UserControl
         {
             new GameNoticeWindow
             {
+                CurrentGameId = CurrentGameId,
                 CurrentGameBiz = CurrentGameId.GameBiz,
                 ParentWindowHandle = (nint)this.XamlRoot.ContentIslandEnvironment.AppWindowId.Value
             }.Activate();

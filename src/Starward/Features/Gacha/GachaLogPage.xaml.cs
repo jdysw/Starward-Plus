@@ -16,6 +16,7 @@ using Starward.Features.GameLauncher;
 using Starward.Features.GameRecord;
 using Starward.Features.ViewHost;
 using Starward.Helpers;
+using Starward.Platforms.Gacha;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -92,6 +93,24 @@ public sealed partial class GachaLogPage : PageBase
             {
                 MenuFlyoutItem_SyncFromHoYoLAB.Visibility = Visibility.Visible;
                 MenuFlyoutItem_SyncFromHoYoLABAll.Visibility = Visibility.Visible;
+            }
+        }
+        if (_gachaLogService is null)
+        {
+            var provider = AppConfig.GetService<PlatformGachaRegistry>().Resolve(CurrentGameBiz);
+            if (provider is not null)
+            {
+                var platformService = new PlatformGachaService(CurrentGameBiz, provider);
+                _gachaLogService = platformService;
+                Image_Emoji.Source = null;
+                MenuFlyoutItem_CloudGame.Visibility = Visibility.Collapsed;
+                if (platformService.OfficialLoginAccount is { } account)
+                {
+                    MenuFlyoutItem_SyncFromMiyoushe.Text = $"从{account.DisplayName}同步";
+                    MenuFlyoutItem_SyncFromMiyoushe.Visibility = Visibility.Visible;
+                    MenuFlyoutItem_SyncFromMiyousheAll.Text = $"重新登录{account.DisplayName}并同步";
+                    MenuFlyoutItem_SyncFromMiyousheAll.Visibility = Visibility.Visible;
+                }
             }
         }
         if (CurrentGameBiz.IsGlobalServer())
@@ -473,15 +492,20 @@ public sealed partial class GachaLogPage : PageBase
             else
             {
                 var path = GameLauncherService.GetGameInstallPath(CurrentGameId);
-                if (!Directory.Exists(path))
+                if (_gachaLogService is not PlatformGachaService && !Directory.Exists(path))
                 {
                     // 游戏未安装
                     InAppToast.MainWindow?.Warning(null, Lang.GachaLogPage_GameNotInstalled);
                     return;
                 }
-                url = _gachaLogService.GetGachaLogUrlFromWebCache(CurrentGameBiz, path);
+                url = _gachaLogService.GetGachaLogUrlFromWebCache(CurrentGameBiz, path ?? string.Empty);
                 if (string.IsNullOrWhiteSpace(url))
                 {
+                    if (_gachaLogService is PlatformGachaService platformService && platformService.OfficialLoginAccount is not null)
+                    {
+                        await SyncFromPlatformAccountAsync(platformService, forceRelogin: false);
+                        return;
+                    }
                     // 无法找到 URL，请在游戏中打开抽卡记录页面
                     errorCount++;
                     if (errorCount > 2 && IsGachaCacheFileExists())
@@ -591,11 +615,44 @@ public sealed partial class GachaLogPage : PageBase
     }
 
 
+    private async Task SyncFromPlatformAccountAsync(PlatformGachaService platformService, bool forceRelogin)
+    {
+        var account = platformService.OfficialLoginAccount;
+        if (account is null)
+        {
+            return;
+        }
+
+        string? tokenPayload = forceRelogin ? null : PlatformAccountStore.GetToken(account.PublisherKey);
+        if (string.IsNullOrWhiteSpace(tokenPayload))
+        {
+            var loginWindow = new PlatformWebLoginWindow(account)
+            {
+                ParentWindowHandle = (nint)this.XamlRoot.ContentIslandEnvironment.AppWindowId.Value,
+            };
+            var result = await loginWindow.LoginAsync();
+            if (result is null)
+            {
+                return;
+            }
+            tokenPayload = result.Value.TokenPayload;
+            PlatformAccountStore.SaveToken(account.PublisherKey, result.Value.Channel, tokenPayload);
+        }
+
+        await UpdateGachaLogInternalAsync(tokenPayload, all: false);
+    }
+
+
     [RelayCommand]
     private async Task SyncFromMiyousheAsync(string? param = null)
     {
         try
         {
+            if (_gachaLogService is PlatformGachaService platformService)
+            {
+                await SyncFromPlatformAccountAsync(platformService, forceRelogin: param is "all");
+                return;
+            }
             if (CurrentGameBiz.Game != GameBiz.nap)
             {
                 InAppToast.MainWindow?.Warning(null, Lang.GachaLogPage_OnlySupportZZZCNServer);
@@ -944,6 +1001,10 @@ public sealed partial class GachaLogPage : PageBase
     [RelayCommand]
     private async Task DeleteGachaCacheFolderAsync()
     {
+        if (_gachaLogService is PlatformGachaService)
+        {
+            return;
+        }
         try
         {
             var installPath = GameLauncherService.GetGameInstallPath(CurrentGameId);
@@ -969,6 +1030,10 @@ public sealed partial class GachaLogPage : PageBase
 
     private bool IsGachaCacheFileExists()
     {
+        if (_gachaLogService is PlatformGachaService)
+        {
+            return false;
+        }
         try
         {
             var installPath = GameLauncherService.GetGameInstallPath(CurrentGameId);

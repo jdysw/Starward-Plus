@@ -23,9 +23,13 @@ public partial class GachaLogItemEx : GachaLogItem
 
     public int Pity { get; set; }
 
+    public int SoftPity { get; set; }
+
+    public int HardPity { get; set; }
+
     public string Icon { get; set; }
 
-    public double Progress => (double)Pity / ((GachaType is GenshinGachaType.WeaponEventWish or StarRailGachaType.LightConeEventWarp or StarRailGachaType.LightConeCollaborationWarp or ZZZGachaType.WEngineChannel or ZZZGachaType.WEngineReverberation or ZZZGachaType.BangbooChannel) ? 80 : 90) * 100;
+    public double Progress => (double)Pity / (HardPity > 0 ? HardPity : ((GachaType is GenshinGachaType.WeaponEventWish or StarRailGachaType.LightConeEventWarp or StarRailGachaType.LightConeCollaborationWarp or ZZZGachaType.WEngineChannel or ZZZGachaType.WEngineReverberation or ZZZGachaType.BangbooChannel) ? 80 : 90)) * 100;
 
 
     public bool IsPointerIn { get; set => SetProperty(ref field, value); }

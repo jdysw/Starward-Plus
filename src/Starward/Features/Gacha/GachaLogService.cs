@@ -6,6 +6,7 @@ using Starward.Core.Gacha;
 using Starward.Core.Gacha.Genshin;
 using Starward.Core.Gacha.StarRail;
 using Starward.Features.Database;
+using Starward.Platforms.Gacha;
 using System;
 using System.Collections.Generic;
 using System.Data;
@@ -51,8 +52,20 @@ internal abstract class GachaLogService
             GameBiz.hk4e => Lang.GachaLogService_WishRecords,
             GameBiz.hkrpg => Lang.GachaLogService_WarpRecords,
             GameBiz.nap => Lang.GachaLogService_SignalSearchRecords,
-            _ => ""
+            _ => GetPlatformGachaLogText(biz)
         };
+    }
+
+    private static string GetPlatformGachaLogText(GameBiz biz)
+    {
+        try
+        {
+            return AppConfig.GetService<PlatformGachaRegistry>().Resolve(biz)?.DisplayTitle ?? "";
+        }
+        catch
+        {
+            return "";
+        }
     }
 
 

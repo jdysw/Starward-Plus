@@ -7,11 +7,15 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Navigation;
 using Starward.Core;
 using Starward.Core.GameRecord;
+using Starward.Features.Gacha;
 using Starward.Features.GameRecord.Genshin;
 using Starward.Features.GameRecord.StarRail;
 using Starward.Features.GameRecord.ZZZ;
 using Starward.Features.Passport;
 using Starward.Features.ViewHost;
+using Starward.Helpers;
+using Starward.Platforms.DailyNote;
+using Starward.Platforms.GameRecord;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -26,6 +30,19 @@ public sealed partial class GameRecordPage : PageBase
     private readonly ILogger<GameRecordPage> _logger = AppConfig.GetLogger<GameRecordPage>();
 
     private readonly GameRecordRoleService _gameRecordService = AppConfig.GetService<GameRecordRoleService>();
+
+    private readonly PlatformGameRecordRegistry _platformGameRecordRegistry = AppConfig.GetService<PlatformGameRecordRegistry>();
+
+    private readonly PlatformDailyNoteRegistry _platformDailyNoteRegistry = AppConfig.GetService<PlatformDailyNoteRegistry>();
+
+    private PlatformGameRecordOverview? _platformOverview;
+    private bool _isPlatformLoading;
+    private string? _platformError;
+    private string? _platformCheckInMessage;
+    private bool _isPlatformCheckingIn;
+    private NavigationViewItem? _platformOverviewNavItem;
+
+    private bool IsThirdPartyGameRecord => _platformGameRecordRegistry.Supports(CurrentGameBiz);
 
 
     public GameRecordPage()
@@ -57,7 +74,10 @@ public sealed partial class GameRecordPage : PageBase
             DispatcherQueue.TryEnqueue(() => _ = InitializeGameRoleAsync());
         });
         await Task.Delay(16);
-        NavigateTo(typeof(BlankPage));
+        if (!IsThirdPartyGameRecord)
+        {
+            NavigateTo(typeof(BlankPage));
+        }
         await InitializeGameRoleAsync();
     }
 
@@ -69,6 +89,10 @@ public sealed partial class GameRecordPage : PageBase
         CurrentRole = null;
         GameRoleList = null!;
         _battleChronicleWindow = null;
+        _platformOverview = null;
+        _platformError = null;
+        _platformCheckInMessage = null;
+        _platformOverviewNavItem = null;
     }
 
 
@@ -159,6 +183,20 @@ public sealed partial class GameRecordPage : PageBase
             // 星布谷地图片
             Image_BattleChronicle.Source = new BitmapImage(new("ms-appx:///Assets/Image/3c983a1795a9f320a12db400a67eace6_7094384988331320602.png"));
         }
+        else if (IsThirdPartyGameRecord)
+        {
+            if (_platformOverviewNavItem is null)
+            {
+                _platformOverviewNavItem = new NavigationViewItem
+                {
+                    Tag = "PlatformGameRecordOverview",
+                    Content = "战绩总览",
+                    Icon = new FontIcon { Glyph = "\uE9D2" },
+                };
+                NavigationView_Toolbox.MenuItems.Add(_platformOverviewNavItem);
+            }
+            NavigationView_Toolbox.SelectedItem = _platformOverviewNavItem;
+        }
     }
 
 
@@ -183,6 +221,11 @@ public sealed partial class GameRecordPage : PageBase
             var item = args.InvokedItemContainer as NavigationViewItem;
             if (item != null)
             {
+                if (item.Tag is "PlatformGameRecordOverview")
+                {
+                    RenderThirdPartyGameRecordView();
+                    return;
+                }
                 if (args.InvokedItemContainer?.IsSelected ?? false)
                 {
                     return;
@@ -316,6 +359,11 @@ public sealed partial class GameRecordPage : PageBase
     /// <returns></returns>
     private async Task InitializeGameRoleAsync()
     {
+        if (IsThirdPartyGameRecord)
+        {
+            await LoadThirdPartyGameRecordAsync();
+            return;
+        }
         try
         {
             LoadGameRoles();
@@ -388,6 +436,11 @@ public sealed partial class GameRecordPage : PageBase
     [RelayCommand]
     private async Task UpdateGameRolesCookieAsync()
     {
+        if (IsThirdPartyGameRecord)
+        {
+            await LoadThirdPartyGameRecordAsync();
+            return;
+        }
         try
         {
             if (GameRoleList is null)
@@ -423,6 +476,11 @@ public sealed partial class GameRecordPage : PageBase
     [RelayCommand]
     private async Task LoginAsync()
     {
+        if (IsThirdPartyGameRecord)
+        {
+            await LoginThirdPartyAccountAsync();
+            return;
+        }
         try
         {
             var model = await MainView.Current.HypLoginAsync();
@@ -451,6 +509,11 @@ public sealed partial class GameRecordPage : PageBase
 
     private void MenuFlyoutItem_DeleteGameRole_Click(object sender, RoutedEventArgs e)
     {
+        if (IsThirdPartyGameRecord)
+        {
+            _ = LogoutThirdPartyAccountAsync();
+            return;
+        }
         GameRecordRole? gameRole = null;
         try
         {
@@ -465,6 +528,182 @@ public sealed partial class GameRecordPage : PageBase
         {
             _logger.LogError(ex, "Delete game role ({gameBiz}, {uid}).", gameRole?.GameBiz, gameRole?.Uid);
         }
+    }
+
+
+    #endregion
+
+
+    #region Third-Party Game Record
+
+
+    private async Task LoadThirdPartyGameRecordAsync()
+    {
+        var provider = _platformGameRecordRegistry.GetProvider(CurrentGameBiz);
+        if (provider is null)
+        {
+            return;
+        }
+
+        var descriptor = provider.GetLoginAccount(CurrentGameBiz);
+        string? savedToken = PlatformAccountStore.GetToken(descriptor.PublisherKey);
+        if (string.IsNullOrWhiteSpace(savedToken))
+        {
+            _platformOverview = null;
+            _platformError = null;
+            _isPlatformLoading = false;
+            CurrentRole = null;
+            GameRoleList = [];
+            RenderThirdPartyGameRecordView();
+            return;
+        }
+
+        _isPlatformLoading = true;
+        _platformError = null;
+        RenderThirdPartyGameRecordView();
+
+        try
+        {
+            var overview = await provider.GetOverviewAsync(CurrentGameBiz, savedToken, UnloadCancellationToken);
+            _platformOverview = overview;
+            _platformError = null;
+            var role = new GameRecordRole
+            {
+                GameBiz = CurrentGameBiz,
+                Uid = long.TryParse(overview.RoleId, out long uid) ? uid : 0,
+                Nickname = overview.RoleName,
+                Region = overview.ServerId,
+                RegionName = overview.ServerName,
+                Level = overview.Level,
+                HeadIcon = overview.AvatarUrl ?? string.Empty,
+            };
+            CurrentRole = role;
+            GameRoleList = [role];
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            _platformError = ex.Message;
+            _logger.LogWarning(ex, "Load third-party game record failed ({GameBiz}).", CurrentGameBiz);
+        }
+        finally
+        {
+            _isPlatformLoading = false;
+            RenderThirdPartyGameRecordView();
+        }
+    }
+
+
+    private async Task LoginThirdPartyAccountAsync()
+    {
+        var provider = _platformGameRecordRegistry.GetProvider(CurrentGameBiz);
+        if (provider is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var descriptor = provider.GetLoginAccount(CurrentGameBiz);
+            var loginWindow = new PlatformWebLoginWindow(descriptor)
+            {
+                ParentWindowHandle = XamlRoot?.GetWindowHandle() ?? nint.Zero,
+            };
+            var result = await loginWindow.LoginAsync();
+            if (result is not null)
+            {
+                PlatformAccountStore.SaveToken(descriptor.PublisherKey, result.Value.Channel, result.Value.TokenPayload);
+                _platformCheckInMessage = null;
+                await LoadThirdPartyGameRecordAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            _platformError = ex.Message;
+            _logger.LogError(ex, "Third-party game record login failed ({GameBiz}).", CurrentGameBiz);
+            RenderThirdPartyGameRecordView();
+        }
+    }
+
+
+    private Task LogoutThirdPartyAccountAsync()
+    {
+        var provider = _platformGameRecordRegistry.GetProvider(CurrentGameBiz);
+        if (provider is not null)
+        {
+            var descriptor = provider.GetLoginAccount(CurrentGameBiz);
+            PlatformAccountStore.DeleteToken(descriptor.PublisherKey);
+        }
+        _platformOverview = null;
+        _platformError = null;
+        _platformCheckInMessage = null;
+        CurrentRole = null;
+        GameRoleList = [];
+        RenderThirdPartyGameRecordView();
+        return Task.CompletedTask;
+    }
+
+
+    private async Task ExecuteThirdPartyCheckInAsync()
+    {
+        var dailyProvider = _platformDailyNoteRegistry.GetProvider(CurrentGameBiz);
+        if (dailyProvider is null)
+        {
+            return;
+        }
+        var descriptor = dailyProvider.GetLoginAccount(CurrentGameBiz);
+        string? savedToken = PlatformAccountStore.GetToken(descriptor.PublisherKey);
+        if (string.IsNullOrWhiteSpace(savedToken))
+        {
+            await LoginThirdPartyAccountAsync();
+            return;
+        }
+
+        _isPlatformCheckingIn = true;
+        _platformCheckInMessage = null;
+        RenderThirdPartyGameRecordView();
+        try
+        {
+            var res = await dailyProvider.CheckInAsync(CurrentGameBiz, savedToken, cachedNote: null, cancellationToken: UnloadCancellationToken);
+            _platformCheckInMessage = res.Message;
+        }
+        catch (Exception ex)
+        {
+            _platformCheckInMessage = $"签到失败：{ex.Message}";
+            _logger.LogWarning(ex, "Third-party check-in from GameRecordPage failed ({GameBiz}).", CurrentGameBiz);
+        }
+        finally
+        {
+            _isPlatformCheckingIn = false;
+            RenderThirdPartyGameRecordView();
+        }
+    }
+
+
+    private void RenderThirdPartyGameRecordView()
+    {
+        var provider = _platformGameRecordRegistry.GetProvider(CurrentGameBiz);
+        if (provider is null)
+        {
+            return;
+        }
+        var descriptor = provider.GetLoginAccount(CurrentGameBiz);
+        bool supportsCheckIn = _platformDailyNoteRegistry.Supports(CurrentGameBiz);
+        frame.Content = PlatformGameRecordViewBuilder.Build(
+            descriptor,
+            _platformOverview,
+            _isPlatformLoading,
+            _platformError,
+            _platformCheckInMessage,
+            _isPlatformCheckingIn,
+            supportsCheckIn,
+            onRefreshAsync: LoadThirdPartyGameRecordAsync,
+            onLoginAsync: LoginThirdPartyAccountAsync,
+            onLogoutAsync: LogoutThirdPartyAccountAsync,
+            onCheckInAsync: ExecuteThirdPartyCheckInAsync);
     }
 
 

@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Starward.Core;
 using Starward.Helpers;
+using Starward.Platforms.Gacha;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -76,6 +77,14 @@ public sealed partial class DeleteGachaLogDialog : ContentDialog
             if (CurrentGameBiz.Game is GameBiz.nap)
             {
                 _gachaLogService = AppConfig.GetService<ZZZGachaService>();
+            }
+            if (_gachaLogService is null)
+            {
+                var provider = AppConfig.GetService<PlatformGachaRegistry>().Resolve(CurrentGameBiz);
+                if (provider is not null)
+                {
+                    _gachaLogService = new PlatformGachaService(CurrentGameBiz, provider);
+                }
             }
 
             if (_gachaLogService is not null)

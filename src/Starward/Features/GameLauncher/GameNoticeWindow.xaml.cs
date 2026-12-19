@@ -5,6 +5,7 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.Web.WebView2.Core;
 using Starward.Core;
+using Starward.Core.HoYoPlay;
 using Starward.Helpers;
 using System;
 using System.Globalization;
@@ -31,6 +32,9 @@ public sealed partial class GameNoticeWindow : WindowBase
     private readonly GameNoticeService _gameNoticeService = AppConfig.GetService<GameNoticeService>();
 
 
+    public GameId? CurrentGameId { get; set; }
+
+
     public GameBiz CurrentGameBiz { get; set; }
 
 
@@ -38,6 +42,15 @@ public sealed partial class GameNoticeWindow : WindowBase
 
 
     public nint ParentWindowHandle { get; set; }
+
+
+    private bool _isThirdPartyNotice;
+
+
+    private bool _isInReaderMode;
+
+
+    private string? _cachedNoticeHtml;
 
 
 
@@ -110,6 +123,12 @@ public sealed partial class GameNoticeWindow : WindowBase
             var key = (VirtualKey)wParam;
             if (key == VirtualKey.Escape)
             {
+                if (_isThirdPartyNotice && _isInReaderMode && !string.IsNullOrEmpty(_cachedNoticeHtml))
+                {
+                    _isInReaderMode = false;
+                    webview.NavigateToString(_cachedNoticeHtml);
+                    return 0;
+                }
                 Close();
                 return 0;
             }
@@ -139,6 +158,12 @@ public sealed partial class GameNoticeWindow : WindowBase
     {
         try
         {
+            _isThirdPartyNotice = PlatformGameNoticeHelper.IsSupportedThirdPartyGame(CurrentGameBiz);
+            if (_isThirdPartyNotice)
+            {
+                await InitializeThirdPartyNoticeWebViewAsync();
+                return;
+            }
             string lang = CultureInfo.CurrentUICulture.Name;
             string url = _gameNoticeService.GetGameNoticeUrl(CurrentGameBiz);
             try
@@ -161,6 +186,67 @@ public sealed partial class GameNoticeWindow : WindowBase
         {
             _logger.LogError(ex, "Initialize game notices");
             Close();
+        }
+    }
+
+
+    private async Task InitializeThirdPartyNoticeWebViewAsync()
+    {
+        try
+        {
+            await webview.EnsureCoreWebView2Async();
+        }
+        catch (Exception e)
+        {
+            _logger.LogError(e, "Initialize WebView2 failed.");
+            Close();
+            return;
+        }
+        webview.CoreWebView2.ProcessFailed += (_, _) => Close();
+        webview.CoreWebView2.WebMessageReceived += CoreWebView2_WebMessageReceived;
+        webview.CoreWebView2.NewWindowRequested += CoreWebView2_NewWindowRequested;
+        webview.CoreWebView2.NavigationCompleted += (_, _) =>
+        {
+            webview.Visibility = Visibility.Visible;
+            timer?.Stop();
+        };
+        await webview.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(PlatformGameNoticeHelper.ReaderOverlayScript);
+        await LoadThirdPartyNoticeBoardAsync(forceRefresh: false);
+    }
+
+
+    private async Task LoadThirdPartyNoticeBoardAsync(bool forceRefresh)
+    {
+        GameContent? content = null;
+        if (CurrentGameId is not null)
+        {
+            try
+            {
+                content = await _gameNoticeService.GetThirdPartyGameContentAsync(CurrentGameId, forceRefresh);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Get third-party game notices ({GameBiz})", CurrentGameBiz);
+            }
+        }
+        _gameNoticeService.MarkThirdPartyNoticeRead(CurrentGameBiz, content);
+        bool isDark = (this.Content as FrameworkElement)?.ActualTheme != ElementTheme.Light;
+        _cachedNoticeHtml = PlatformGameNoticeHelper.BuildNoticeBoardHtml(CurrentGameBiz, content, isDark);
+        _isInReaderMode = false;
+        webview.NavigateToString(_cachedNoticeHtml);
+        webview.Visibility = Visibility.Visible;
+        timer?.Stop();
+    }
+
+
+    private void CoreWebView2_NewWindowRequested(CoreWebView2 sender, CoreWebView2NewWindowRequestedEventArgs args)
+    {
+        args.Handled = true;
+        if (Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+        {
+            _isInReaderMode = true;
+            sender.Navigate(uri.ToString());
         }
     }
 
@@ -247,12 +333,37 @@ public sealed partial class GameNoticeWindow : WindowBase
             {
                 Close();
             }
-            if (action is "url")
+            else if (action is "url")
             {
                 if (Uri.TryCreate(param, UriKind.RelativeOrAbsolute, out var uri))
                 {
                     await Launcher.LaunchUriAsync(uri);
                 }
+            }
+            else if (action is "open" && _isThirdPartyNotice)
+            {
+                if (Uri.TryCreate(param, UriKind.Absolute, out var uri)
+                    && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+                {
+                    _isInReaderMode = true;
+                    sender.Navigate(uri.ToString());
+                }
+            }
+            else if (action is "back" && _isThirdPartyNotice)
+            {
+                if (!string.IsNullOrEmpty(_cachedNoticeHtml))
+                {
+                    _isInReaderMode = false;
+                    webview.NavigateToString(_cachedNoticeHtml);
+                }
+                else
+                {
+                    Close();
+                }
+            }
+            else if (action is "refresh" && _isThirdPartyNotice)
+            {
+                await LoadThirdPartyNoticeBoardAsync(forceRefresh: true);
             }
         }
         catch (Exception ex)

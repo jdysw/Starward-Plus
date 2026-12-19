@@ -20,6 +20,7 @@ using Starward.Features.Setting;
 using Starward.Features.Update;
 using Starward.GameInstall;
 using Starward.Helpers;
+using Starward.Platforms.GameRecord;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -222,12 +223,25 @@ public sealed partial class MainView : UserControl
         NavigationViewItem_SelfQuery.Visibility = CurrentGameFeatureConfig.SupportedPages.Contains(nameof(SelfQueryPage)).ToVisibility();
         NavigationViewItem_GenshinBeyondGacha.Visibility = CurrentGameFeatureConfig.SupportedPages.Contains(nameof(GenshinBeyondGachaPage)).ToVisibility();
 
-        if (CurrentGameId?.GameBiz.IsChinaServer() ?? false)
+        if (CurrentGameId is not null)
+        {
+            string gachaText = GachaLogService.GetGachaLogText(CurrentGameId.GameBiz);
+            TextBlock_GachaLog.Text = gachaText;
+            ToolTipService.SetToolTip(NavigationViewItem_GachaLog, gachaText);
+        }
+
+        if (CurrentGameId is not null && AppConfig.GetService<PlatformGameRecordRegistry>().Supports(CurrentGameId.GameBiz))
+        {
+            const string recordText = "游戏战绩";
+            ToolTipService.SetToolTip(NavigationViewItem_HoyolabToolbox, recordText);
+            TextBlock_HoyolabToolbox.Text = recordText;
+        }
+        else if (CurrentGameId?.GameBiz.IsChinaServer() ?? false)
         {
             ToolTipService.SetToolTip(NavigationViewItem_HoyolabToolbox, Lang.HyperionToolbox);
             TextBlock_HoyolabToolbox.Text = Lang.HyperionToolbox;
         }
-        if (CurrentGameId?.GameBiz.IsGlobalServer() ?? false)
+        else if (CurrentGameId?.GameBiz.IsGlobalServer() ?? false)
         {
             ToolTipService.SetToolTip(NavigationViewItem_HoyolabToolbox, Lang.HoYoLABToolbox);
             TextBlock_HoyolabToolbox.Text = Lang.HoYoLABToolbox;

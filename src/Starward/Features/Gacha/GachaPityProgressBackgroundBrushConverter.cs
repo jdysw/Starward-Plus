@@ -24,7 +24,12 @@ internal partial class GachaPityProgressBackgroundBrushConverter : IValueConvert
             var brush = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0), Opacity = 0.4 };
             int point = 74;
             double guarantee = 90;
-            if (item.GachaType is GenshinGachaType.WeaponEventWish or StarRailGachaType.LightConeEventWarp or StarRailGachaType.LightConeCollaborationWarp)
+            if (item.HardPity > 0)
+            {
+                point = item.SoftPity > 0 ? item.SoftPity : (int)Math.Round(item.HardPity * 0.8);
+                guarantee = item.HardPity;
+            }
+            else if (item.GachaType is GenshinGachaType.WeaponEventWish or StarRailGachaType.LightConeEventWarp or StarRailGachaType.LightConeCollaborationWarp)
             {
                 point = 63;
                 guarantee = 80;
