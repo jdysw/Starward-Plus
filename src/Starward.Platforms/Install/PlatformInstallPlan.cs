@@ -28,6 +28,14 @@ public sealed record PlatformDownloadItem(
 {
     // A raw, uncompressed file inside a larger CDN object.
     public (long Offset, long ContainerSize)? SourceRange { get; init; }
+
+    // Optional binary diff (e.g. Kuro .krpdiff / HDiffPatch) targeting an existing file on disk.
+    public bool IsBinaryDiff { get; init; }
+    public string? SourceFileMd5 { get; init; }
+    public long TargetSize { get; init; }
+    public string? TargetMd5 { get; init; }
+    public string? FallbackPrimaryUrl { get; init; }
+    public IReadOnlyList<string>? FallbackBackupUrls { get; init; }
 }
 
 public sealed record PlatformInstallPlan(
@@ -36,10 +44,22 @@ public sealed record PlatformInstallPlan(
     string TargetVersion,
     PlatformInstallMode Mode,
     IReadOnlyList<PlatformDownloadItem> Items,
-    bool IsPredownload = false)
+    bool IsPredownload = false,
+    IReadOnlyList<string>? DeleteFiles = null)
 {
     public long TotalBytes => Items.Sum(x => Math.Max(0, x.Size));
 }
+
+public sealed record DiskSpaceCheckResult(
+    bool Sufficient,
+    long RequiredBytes,
+    long AvailableBytes,
+    string DriveRoot);
+
+public sealed record ObsoleteFileEntry(
+    string RelativePath,
+    string FullPath,
+    long Size);
 
 public interface IPlatformInstallableProvider : IGamePlatformProvider
 {

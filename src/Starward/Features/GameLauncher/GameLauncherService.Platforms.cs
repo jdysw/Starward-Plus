@@ -3,6 +3,7 @@ using Starward.Core.HoYoPlay;
 using Starward.Platforms;
 using Starward.Platforms.Neverness;
 using Starward.Platforms.SilverPalace;
+using Starward.Platforms.Kuro;
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -98,6 +99,38 @@ internal partial class GameLauncherService
                 }
             }
         }
+        // Native Arknights: Endfield direct launch (MIT pattern: Kelcoin/EndfieldDirectLauncher).
+        // Launches Endfield.exe under a suspended publisher-signed Games.exe parent process to satisfy SDK errorCode 10100 check.
+        if (gameId == PlatformIds.EndfieldCN || gameId == PlatformIds.EndfieldGlobal)
+        {
+            bool useCustomThirdPartyTool = AppConfig.GetEnableThirdPartyTool(gameId)
+                && AppConfig.GetThirdPartyToolPath(gameId) is string configuredTool
+                && !string.IsNullOrWhiteSpace(configuredTool)
+                && File.Exists(configuredTool);
+            if (!useCustomThirdPartyTool)
+            {
+                string? folder = !string.IsNullOrWhiteSpace(installPath) ? installPath : GetGameInstallPath(gameId);
+                string? endfieldExe = null;
+                if (!string.IsNullOrWhiteSpace(folder))
+                {
+                    var (_, resolved) = await _platformRegistry.TryResolveLaunchExePathAsync(gameId, folder, cancellation);
+                    endfieldExe = !string.IsNullOrWhiteSpace(resolved) ? resolved : Path.Join(folder, "Endfield.exe");
+                }
+                if (string.IsNullOrWhiteSpace(endfieldExe) || !File.Exists(endfieldExe))
+                {
+                    throw new FileNotFoundException("未找到终末地客户端 Endfield.exe，请检查游戏安装目录。", "Endfield.exe");
+                }
+                cancellation.ThrowIfCancellationRequested();
+                Process game = await EndfieldDirectLauncher.StartAsync(
+                    gameId,
+                    endfieldExe,
+                    AppConfig.GetStartArgument(gameId),
+                    _logger,
+                    cancellation);
+                await _playTimeRecorderService.StartProcessToLogAsync(gameId, game.Id);
+                return game;
+            }
+        }
         return null;
     }
 
@@ -117,14 +150,37 @@ internal partial class GameLauncherService
 
     private async Task<StringBuilder> BuildPlatformArgumentsAsync(GameId gameId, string? installPath, CancellationToken token)
     {
+        if (_platformRegistry.ResolveByGameId(gameId) is KuroPlatformProvider kuroProvider)
+        {
+            string? savedTier = AppConfig.GetKuroQualityLevel(gameId);
+            if (!string.IsNullOrWhiteSpace(savedTier))
+            {
+                kuroProvider.SetPreferredQualityTier(gameId, savedTier);
+            }
+            string? kuroDir = !string.IsNullOrWhiteSpace(installPath) ? installPath : GetGameInstallPath(gameId);
+            string effectiveTier = kuroProvider.ResolveEffectiveLaunchTier(gameId, kuroDir);
+            kuroProvider.SetPreferredQualityTier(gameId, effectiveTier);
+            kuroProvider.SetUseDx11(gameId, AppConfig.GetKuroUseDx11(gameId));
+        }
         var sb = new StringBuilder();
+        string userStartArgs = AppConfig.GetStartArgument(gameId)?.Trim() ?? string.Empty;
         string? platformArgs = await _platformRegistry.TryResolveLaunchArgumentsAsync(gameId, token);
         if (!string.IsNullOrWhiteSpace(platformArgs))
         {
-            sb.Append(platformArgs.Trim());
-            sb.Append(' ');
+            foreach (string argToken in platformArgs.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                bool isDuplicateKrqlv = argToken.StartsWith("-krqlv=", StringComparison.OrdinalIgnoreCase)
+                    && userStartArgs.Contains("-krqlv=", StringComparison.OrdinalIgnoreCase);
+                bool isDuplicateDx11 = argToken.Equals("-dx11", StringComparison.OrdinalIgnoreCase)
+                    && (userStartArgs.Contains("-dx11", StringComparison.OrdinalIgnoreCase) || userStartArgs.Contains("-dx12", StringComparison.OrdinalIgnoreCase));
+                if (!isDuplicateKrqlv && !isDuplicateDx11)
+                {
+                    sb.Append(argToken);
+                    sb.Append(' ');
+                }
+            }
         }
-        sb.Append(AppConfig.GetStartArgument(gameId)?.Trim());
+        sb.Append(userStartArgs);
         return sb;
     }
 }

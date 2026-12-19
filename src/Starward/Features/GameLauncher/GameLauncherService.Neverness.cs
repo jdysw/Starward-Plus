@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.Logging;
+﻿﻿using Microsoft.Extensions.Logging;
 using Microsoft.UI.Windowing;
 using Starward.Core.HoYoPlay;
 using Starward.Features.ViewHost;

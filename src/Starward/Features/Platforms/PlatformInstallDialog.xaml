@@ -35,6 +35,19 @@
                     Content="浏览..." />
         </Grid>
 
+        <StackPanel x:Name="Panel_QualityTier"
+                    Spacing="6"
+                    Visibility="Collapsed">
+            <ComboBox x:Name="ComboBox_QualityTier"
+                      HorizontalAlignment="Stretch"
+                      Header="画质资源包"
+                      SelectionChanged="ComboBox_QualityTier_SelectionChanged" />
+            <TextBlock FontSize="12"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                       Text="按所选画质档位下载资源；若目录中已有其他画质包，将被自动保留，可在游戏设置中自行确认删除。"
+                       TextWrapping="Wrap" />
+        </StackPanel>
+
         <StackPanel x:Name="Panel_Progress"
                     Spacing="6"
                     Visibility="Collapsed">

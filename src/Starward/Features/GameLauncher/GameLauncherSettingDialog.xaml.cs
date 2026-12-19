@@ -130,7 +130,6 @@ public sealed partial class GameLauncherSettingDialog : ContentDialogBase
         await InitializePlatformSettingsAsync();
     }
 
-
     protected override void OnUnloaded()
     {
         FlipView_Settings.Items.Clear();

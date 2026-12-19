@@ -9,6 +9,7 @@ using Starward.Platforms;
 using Starward.Platforms.Install;
 using System;
 using System.Collections.Concurrent;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 

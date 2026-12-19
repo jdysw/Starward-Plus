@@ -224,7 +224,7 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
         {
             try
             {
-                string xmlText = await _httpClient.GetStringAsync(url, cancellationToken).ConfigureAwait(false);
+                string xmlText = await PlatformHttpHelper.GetStringWithRetryAsync(_httpClient, url, cancellationToken).ConfigureAwait(false);
                 var doc = XDocument.Parse(xmlText);
                 string? resVerStr = doc.Root?.Element("ResVersion")?.Value?.Trim();
                 string? preVerStr = doc.Root?.Element("UpdateResVersion")?.Value?.Trim();
@@ -406,7 +406,7 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
         {
             try
             {
-                string xmlText = await _httpClient.GetStringAsync(url, cancellationToken).ConfigureAwait(false);
+                string xmlText = await PlatformHttpHelper.GetStringWithRetryAsync(_httpClient, url, cancellationToken).ConfigureAwait(false);
                 var doc = XDocument.Parse(xmlText);
                 string? resVer = doc.Root?.Element("ResVersion")?.Value?.Trim();
                 string? preVer = doc.Root?.Element("UpdateResVersion")?.Value?.Trim();
@@ -440,7 +440,7 @@ public sealed class NevernessPlatformProvider : IPlatformInstallableProvider
         {
             try
             {
-                return await _httpClient.GetByteArrayAsync(url, cancellationToken).ConfigureAwait(false);
+                return await PlatformHttpHelper.GetByteArrayWithRetryAsync(_httpClient, url, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {

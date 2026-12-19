@@ -2,10 +2,22 @@ using Microsoft.Extensions.Logging;
 using Starward.Core;
 using Starward.Core.HoYoPlay;
 using Starward.Platforms.Install;
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Text.Json;
 
 namespace Starward.Platforms.Kuro;
+
+public sealed record KuroResourcePackInfo(
+    string Tier,
+    string DisplayName,
+    string Description,
+    string Version,
+    long RemoteBytes,
+    bool IsAvailableRemotely,
+    bool IsInstalledLocally,
+    long LocalBytes,
+    string LocalRelativePath);
 
 public sealed record KuroGameProfile(
     GameId GameId,
@@ -40,8 +52,14 @@ public sealed class KuroPlatformProvider : IPlatformInstallableProvider
     private const string GlobalHost = "https://prod-alicdn-gamestarter.kurogame.com";
     private const string BackupHost = "https://prod-volcdn-gamestarter.kurogame.net";
 
+    private static readonly string[] QualityTierOrder = ["uhd", "hd", "sd"];
+
+    public static readonly IReadOnlyList<string> ProtectedQualityTierPrefixes = ["Client/Content/UHD/", "Client/Content/HD/", "Client/Content/SD/"];
+
     private readonly HttpClient _httpClient;
     private readonly ILogger<KuroPlatformProvider> _logger;
+    private readonly ConcurrentDictionary<string, string> _preferredTiers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, bool> _useDx11 = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly IReadOnlyList<KuroGameProfile> Profiles =
     [
@@ -183,7 +201,10 @@ public sealed class KuroPlatformProvider : IPlatformInstallableProvider
             {
                 BasePlatformClient.TryParseLooseVersion(verEl.GetString(), out latest);
             }
-            if (doc.RootElement.TryGetProperty("predownload", out var pre)
+            bool predownloadDisabled = doc.RootElement.TryGetProperty("predownloadSwitch", out var swEl)
+                && swEl.ValueKind == JsonValueKind.Number && swEl.TryGetInt32(out int swVal) && swVal == 0;
+            if (!predownloadDisabled
+                && doc.RootElement.TryGetProperty("predownload", out var pre)
                 && pre.ValueKind == JsonValueKind.Object
                 && pre.TryGetProperty("version", out var preVerEl))
             {
@@ -198,11 +219,330 @@ public sealed class KuroPlatformProvider : IPlatformInstallableProvider
         }
     }
 
-    public async Task<PlatformInstallPlan?> BuildInstallPlanAsync(GameId gameId, string? localVersion = null, CancellationToken cancellationToken = default)
+    public static string NormalizeQualityTier(string? tier)
+    {
+        return tier?.Trim().ToLowerInvariant() switch
+        {
+            "uhd" => "uhd",
+            "sd" => "sd",
+            _ => "hd",
+        };
+    }
+
+    public static string GetTierDisplayName(string? tier) => NormalizeQualityTier(tier) switch
+    {
+        "uhd" => "超清 (UHD)",
+        "sd" => "标清 (SD)",
+        _ => "高清 (HD)",
+    };
+
+    public static string GetTierDescription(string? tier) => NormalizeQualityTier(tier) switch
+    {
+        "uhd" => "最高画质纹理资源，适合高分辨率/高配设备",
+        "sd" => "轻量标清画质资源，占用磁盘空间最小",
+        _ => "标准高清画质资源，画质与体积均衡",
+    };
+
+    public static string GetTierRelativeDir(string tier)
+        => Path.Combine("Client", "Content", NormalizeQualityTier(tier).ToUpperInvariant());
+
+    public string GetPreferredQualityTier(GameId gameId)
+    {
+        if (_preferredTiers.TryGetValue(gameId.Id, out string? saved))
+        {
+            return NormalizeQualityTier(saved);
+        }
+        return "hd";
+    }
+
+    public void SetPreferredQualityTier(GameId gameId, string? tier)
+    {
+        _preferredTiers[gameId.Id] = NormalizeQualityTier(tier);
+    }
+
+    public bool GetUseDx11(GameId gameId) => _useDx11.TryGetValue(gameId.Id, out bool enabled) && enabled;
+
+    public void SetUseDx11(GameId gameId, bool enabled) => _useDx11[gameId.Id] = enabled;
+
+    public static (long LogBytes, long ShaderCacheBytes) GetCacheAndLogStats(string? installPath)
+    {
+        if (string.IsNullOrWhiteSpace(installPath) || !Directory.Exists(installPath))
+        {
+            return (0, 0);
+        }
+        long logs = GetDirectorySizeBytes(Path.Combine(installPath, "Client", "Saved", "Logs"))
+            + GetDirectorySizeBytes(Path.Combine(installPath, "Client", "Saved", "Crashes"));
+        long shaders = GetDirectorySizeBytes(Path.Combine(installPath, "Client", "Saved", "PSO"))
+            + GetDirectorySizeBytes(Path.Combine(installPath, "Client", "Saved", "ShaderCache"))
+            + GetDirectorySizeBytes(Path.Combine(installPath, "Client", "Saved", "D3DShaderCache"));
+        return (logs, shaders);
+    }
+
+    public static long ClearCacheAndLogs(string installPath, bool clearLogs = true, bool clearShaderCache = true)
+    {
+        if (string.IsNullOrWhiteSpace(installPath) || !Directory.Exists(installPath))
+        {
+            return 0;
+        }
+        string rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installPath)) + Path.DirectorySeparatorChar;
+        var targets = new List<string>();
+        if (clearLogs)
+        {
+            targets.Add(Path.Combine(installPath, "Client", "Saved", "Logs"));
+            targets.Add(Path.Combine(installPath, "Client", "Saved", "Crashes"));
+        }
+        if (clearShaderCache)
+        {
+            targets.Add(Path.Combine(installPath, "Client", "Saved", "PSO"));
+            targets.Add(Path.Combine(installPath, "Client", "Saved", "ShaderCache"));
+            targets.Add(Path.Combine(installPath, "Client", "Saved", "D3DShaderCache"));
+        }
+        long freed = 0;
+        foreach (string dir in targets)
+        {
+            string full = Path.GetFullPath(dir);
+            if (!full.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(full))
+            {
+                continue;
+            }
+            foreach (string file in Directory.EnumerateFiles(full, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    long len = new FileInfo(file).Length;
+                    File.Delete(file);
+                    freed += len;
+                }
+                catch { }
+            }
+        }
+        return freed;
+    }
+
+    public static (string ChannelName, bool IsBilibili) DetectLocalChannel(string? installPath)
+    {
+        if (string.IsNullOrWhiteSpace(installPath) || !Directory.Exists(installPath))
+        {
+            return ("未知", false);
+        }
+        try
+        {
+            string[] biliMarkers =
+            [
+                Path.Combine(installPath, "Client", "Binaries", "Win64", "ThirdParty", "KrPcSdk_Mainland", "KRSDKRes", "Bilibili"),
+                Path.Combine(installPath, "Client", "Binaries", "Win64", "PCGameSDK.dll"),
+            ];
+            foreach (string m in biliMarkers)
+            {
+                if (Directory.Exists(m) || File.Exists(m))
+                {
+                    return ("Bilibili 渠道服", true);
+                }
+            }
+            string sdkCfg = Path.Combine(installPath, "Client", "Binaries", "Win64", "ThirdParty", "KrPcSdk_Mainland", "KRSDKRes", "KRSDKConfig.json");
+            if (File.Exists(sdkCfg))
+            {
+                string txt = File.ReadAllText(sdkCfg);
+                if (txt.Contains("bilibili", StringComparison.OrdinalIgnoreCase) || txt.Contains("\"channel_id\": \"205\"", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("Bilibili 渠道服", true);
+                }
+            }
+        }
+        catch { }
+        return ("官服", false);
+    }
+
+    public static IReadOnlyList<string> GetLocalInstalledTiers(string? installPath)
+    {
+        var installed = new List<string>();
+        if (string.IsNullOrWhiteSpace(installPath) || !Directory.Exists(installPath))
+        {
+            return installed;
+        }
+        foreach (string tier in QualityTierOrder)
+        {
+            string dir = Path.Combine(installPath, GetTierRelativeDir(tier));
+            if (Directory.Exists(dir))
+            {
+                try
+                {
+                    if (Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Any())
+                    {
+                        installed.Add(tier);
+                    }
+                }
+                catch { }
+            }
+        }
+        return installed;
+    }
+
+    public string ResolveEffectiveLaunchTier(GameId gameId, string? installPath)
+    {
+        string preferred = GetPreferredQualityTier(gameId);
+        var installed = GetLocalInstalledTiers(installPath);
+        if (installed.Count == 0 || installed.Contains(preferred, StringComparer.OrdinalIgnoreCase))
+        {
+            return preferred;
+        }
+        return installed[0];
+    }
+
+    public static long GetDirectorySizeBytes(string path)
+    {
+        if (!Directory.Exists(path))
+        {
+            return 0;
+        }
+        long total = 0;
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    total += new FileInfo(file).Length;
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return total;
+    }
+
+    public static long DeleteLocalResourcePack(string installPath, string tier)
+    {
+        string normalized = NormalizeQualityTier(tier);
+        if (string.IsNullOrWhiteSpace(installPath) || !Directory.Exists(installPath))
+        {
+            return 0;
+        }
+        string rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installPath)) + Path.DirectorySeparatorChar;
+        string targetFull = Path.GetFullPath(Path.Combine(installPath, GetTierRelativeDir(normalized)));
+        string folderName = Path.GetFileName(Path.TrimEndingDirectorySeparator(targetFull));
+        if (!targetFull.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase)
+            || !(folderName.Equals("UHD", StringComparison.OrdinalIgnoreCase)
+                || folderName.Equals("HD", StringComparison.OrdinalIgnoreCase)
+                || folderName.Equals("SD", StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new InvalidOperationException($"拒绝删除非画质资源包目录：{targetFull}");
+        }
+        if (!Directory.Exists(targetFull))
+        {
+            return 0;
+        }
+        long freed = GetDirectorySizeBytes(targetFull);
+        Directory.Delete(targetFull, recursive: true);
+        return freed;
+    }
+
+    public async Task<IReadOnlyList<KuroResourcePackInfo>> GetResourcePacksAsync(
+        GameId gameId,
+        string? installPath,
+        CancellationToken cancellationToken = default)
+    {
+        var profile = Profiles.FirstOrDefault(p => p.GameId == gameId);
+        var results = new List<KuroResourcePackInfo>();
+        if (profile is null)
+        {
+            return results;
+        }
+
+        JsonDocument? indexDoc = null;
+        try
+        {
+            indexDoc = await FetchJsonWithGzipAsync(profile.NewIndexUrl, profile.LegacyIndexUrl, cancellationToken).ConfigureAwait(false);
+        }
+        catch { }
+
+        using (indexDoc)
+        {
+            bool hasPacksObj = indexDoc is not null
+                && indexDoc.RootElement.TryGetProperty("resourcePacks", out var packsObj)
+                && packsObj.ValueKind == JsonValueKind.Object;
+            JsonElement packs = hasPacksObj ? indexDoc!.RootElement.GetProperty("resourcePacks") : default;
+
+            string defaultVersion = string.Empty;
+            long defaultSize = 0;
+            if (indexDoc is not null && indexDoc.RootElement.TryGetProperty("default", out var defEl) && defEl.ValueKind == JsonValueKind.Object)
+            {
+                if (defEl.TryGetProperty("version", out var dv)) defaultVersion = dv.GetString() ?? string.Empty;
+                if (defEl.TryGetProperty("config", out var dc) && dc.ValueKind == JsonValueKind.Object)
+                {
+                    defaultSize = TryReadPackSize(dc);
+                }
+            }
+
+            foreach (string tier in QualityTierOrder)
+            {
+                string relDir = GetTierRelativeDir(tier);
+                string fullDir = !string.IsNullOrWhiteSpace(installPath) ? Path.Combine(installPath, relDir) : string.Empty;
+                long localBytes = !string.IsNullOrWhiteSpace(fullDir) ? GetDirectorySizeBytes(fullDir) : 0;
+                bool installed = localBytes > 0;
+
+                bool remoteAvailable = false;
+                string version = defaultVersion;
+                long remoteBytes = 0;
+
+                if (hasPacksObj && packs.TryGetProperty(tier, out var tierEl) && tierEl.ValueKind == JsonValueKind.Object)
+                {
+                    remoteAvailable = true;
+                    if (tierEl.TryGetProperty("version", out var tv) && !string.IsNullOrWhiteSpace(tv.GetString()))
+                    {
+                        version = tv.GetString()!;
+                    }
+                    remoteBytes = TryReadPackSize(tierEl);
+                }
+                else if (!hasPacksObj && !string.IsNullOrWhiteSpace(defaultVersion) && tier == "hd")
+                {
+                    remoteAvailable = true;
+                    remoteBytes = defaultSize;
+                }
+
+                results.Add(new KuroResourcePackInfo(
+                    tier,
+                    GetTierDisplayName(tier),
+                    GetTierDescription(tier),
+                    version,
+                    remoteBytes,
+                    remoteAvailable,
+                    installed,
+                    localBytes,
+                    relDir));
+            }
+        }
+
+        return results;
+    }
+
+    private static long TryReadPackSize(JsonElement el)
+    {
+        string[] sizeKeys = ["size", "packageSize", "unCompressSize", "totalSize"];
+        foreach (string key in sizeKeys)
+        {
+            if (el.TryGetProperty(key, out var s))
+            {
+                if (s.ValueKind == JsonValueKind.Number && s.TryGetInt64(out long v) && v > 0) return v;
+                if (s.ValueKind == JsonValueKind.String && long.TryParse(s.GetString(), out long sv) && sv > 0) return sv;
+            }
+        }
+        return 0;
+    }
+
+    public Task<PlatformInstallPlan?> BuildInstallPlanAsync(GameId gameId, string? localVersion = null, CancellationToken cancellationToken = default)
+        => BuildInstallPlanForTierAsync(gameId, localVersion, GetPreferredQualityTier(gameId), cancellationToken);
+
+    public async Task<PlatformInstallPlan?> BuildInstallPlanForTierAsync(
+        GameId gameId,
+        string? localVersion,
+        string? qualityTier,
+        CancellationToken cancellationToken = default)
     {
         var profile = Profiles.FirstOrDefault(p => p.GameId == gameId);
         if (profile is null) return null;
 
+        string requestedTier = NormalizeQualityTier(qualityTier);
         using var indexDoc = await FetchJsonWithGzipAsync(profile.NewIndexUrl, profile.LegacyIndexUrl, cancellationToken).ConfigureAwait(false);
         if (indexDoc is null)
         {
@@ -213,6 +553,7 @@ public sealed class KuroPlatformProvider : IPlatformInstallableProvider
         var cdnBases = new List<string>();
         string? indexFilePath = null;
         string? baseRel = null;
+        string resolvedTier = requestedTier;
 
         if (indexDoc.RootElement.TryGetProperty("cdnList", out var topCdns) && topCdns.ValueKind == JsonValueKind.Array)
         {
@@ -224,14 +565,29 @@ public sealed class KuroPlatformProvider : IPlatformInstallableProvider
                 }
             }
         }
-        if (indexDoc.RootElement.TryGetProperty("resourcePacks", out var packs)
-            && packs.TryGetProperty("uhd", out var uhd))
+
+        bool matchedPack = false;
+        JsonElement matchedPackEl = default;
+        if (indexDoc.RootElement.TryGetProperty("resourcePacks", out var packs) && packs.ValueKind == JsonValueKind.Object)
         {
-            if (uhd.TryGetProperty("version", out var vEl)) version = vEl.GetString() ?? version;
-            if (uhd.TryGetProperty("indexFile", out var iEl)) indexFilePath = iEl.GetString()?.TrimStart('/');
-            if (uhd.TryGetProperty("baseUrl", out var bEl)) baseRel = bEl.GetString()?.Trim('/');
+            string[] probeOrder = [requestedTier, "hd", "uhd", "sd"];
+            foreach (string candidate in probeOrder)
+            {
+                if (packs.TryGetProperty(candidate, out var packEl) && packEl.ValueKind == JsonValueKind.Object)
+                {
+                    if (packEl.TryGetProperty("version", out var vEl)) version = vEl.GetString() ?? version;
+                    if (packEl.TryGetProperty("indexFile", out var iEl)) indexFilePath = iEl.GetString()?.TrimStart('/');
+                    if (packEl.TryGetProperty("resourcesBasePath", out var rEl) && !string.IsNullOrWhiteSpace(rEl.GetString())) baseRel = rEl.GetString()?.Trim('/');
+                    else if (packEl.TryGetProperty("baseUrl", out var bEl)) baseRel = bEl.GetString()?.Trim('/');
+                    resolvedTier = candidate;
+                    matchedPackEl = packEl;
+                    matchedPack = !string.IsNullOrWhiteSpace(indexFilePath) && !string.IsNullOrWhiteSpace(baseRel);
+                    if (matchedPack) break;
+                }
+            }
         }
-        else if (indexDoc.RootElement.TryGetProperty("default", out var def))
+
+        if (!matchedPack && indexDoc.RootElement.TryGetProperty("default", out var def))
         {
             if (def.TryGetProperty("version", out var vEl)) version = vEl.GetString() ?? version;
             if (cdnBases.Count == 0 && def.TryGetProperty("cdnList", out var cdnList) && cdnList.ValueKind == JsonValueKind.Array)
@@ -246,8 +602,14 @@ public sealed class KuroPlatformProvider : IPlatformInstallableProvider
             }
             if (def.TryGetProperty("config", out var configEl))
             {
+                matchedPackEl = configEl;
                 if (configEl.TryGetProperty("indexFile", out var iEl)) indexFilePath = iEl.GetString()?.TrimStart('/');
-                if (configEl.TryGetProperty("baseUrl", out var bEl)) baseRel = bEl.GetString()?.Trim('/');
+                if (configEl.TryGetProperty("resourcesBasePath", out var rEl) && !string.IsNullOrWhiteSpace(rEl.GetString())) baseRel = rEl.GetString()?.Trim('/');
+                else if (configEl.TryGetProperty("baseUrl", out var bEl)) baseRel = bEl.GetString()?.Trim('/');
+            }
+            if (string.IsNullOrWhiteSpace(baseRel) && def.TryGetProperty("resourcesBasePath", out var defResBase))
+            {
+                baseRel = defResBase.GetString()?.Trim('/');
             }
         }
 
@@ -264,6 +626,9 @@ public sealed class KuroPlatformProvider : IPlatformInstallableProvider
             throw new InvalidDataException("无法解析库洛游戏资源清单（indexFile.json）。");
         }
 
+        // Optional: resolve Kuro binary diff (.krpdiff) entries from patchConfig when upgrading from a known localVersion
+        var diffMap = await TryLoadKuroPatchDiffMapAsync(matchedPackEl, localVersion, cdnBases, cancellationToken).ConfigureAwait(false);
+
         var items = new List<PlatformDownloadItem>();
         foreach (var res in resources.EnumerateArray())
         {
@@ -275,19 +640,49 @@ public sealed class KuroPlatformProvider : IPlatformInstallableProvider
 
             string primary = $"{cdnBases[0]}/{baseRel}/{cleanDest}";
             var backups = cdnBases.Skip(1).Select(b => $"{b}/{baseRel}/{cleanDest}").ToList();
-            items.Add(new PlatformDownloadItem(cleanDest, primary, backups, size, md5));
+
+            if (diffMap is not null && diffMap.TryGetValue(cleanDest, out var diffEntry))
+            {
+                items.Add(new PlatformDownloadItem(cleanDest, diffEntry.PrimaryUrl, diffEntry.BackupUrls, diffEntry.DiffSize, diffEntry.DiffMd5)
+                {
+                    IsBinaryDiff = true,
+                    SourceFileMd5 = diffEntry.SourceMd5,
+                    TargetSize = size,
+                    TargetMd5 = md5,
+                    FallbackPrimaryUrl = primary,
+                    FallbackBackupUrls = backups,
+                });
+            }
+            else
+            {
+                items.Add(new PlatformDownloadItem(cleanDest, primary, backups, size, md5));
+            }
         }
 
-        return new PlatformInstallPlan(gameId, profile.DisplayName, version, PlatformInstallMode.FileManifest, items);
+        var deleteFiles = ReadDeleteFilesList(manifestDoc.RootElement);
+        string displayLabel = $"{profile.DisplayName} · {GetTierDisplayName(resolvedTier)}";
+        return new PlatformInstallPlan(gameId, displayLabel, version, PlatformInstallMode.FileManifest, items, DeleteFiles: deleteFiles);
     }
 
-    public async Task<PlatformInstallPlan?> BuildPredownloadPlanAsync(GameId gameId, string? localVersion = null, CancellationToken cancellationToken = default)
+    public Task<PlatformInstallPlan?> BuildPredownloadPlanAsync(GameId gameId, string? localVersion = null, CancellationToken cancellationToken = default)
+        => BuildPredownloadPlanForTierAsync(gameId, localVersion, GetPreferredQualityTier(gameId), cancellationToken);
+
+    public async Task<PlatformInstallPlan?> BuildPredownloadPlanForTierAsync(
+        GameId gameId,
+        string? localVersion,
+        string? qualityTier,
+        CancellationToken cancellationToken = default)
     {
         var profile = Profiles.FirstOrDefault(p => p.GameId == gameId);
         if (profile is null) return null;
 
+        string requestedTier = NormalizeQualityTier(qualityTier);
         using var indexDoc = await FetchJsonWithGzipAsync(profile.NewIndexUrl, profile.LegacyIndexUrl, cancellationToken).ConfigureAwait(false);
+        bool predownloadDisabled = indexDoc is not null
+            && indexDoc.RootElement.TryGetProperty("predownloadSwitch", out var swEl)
+            && swEl.ValueKind == JsonValueKind.Number && swEl.TryGetInt32(out int swVal) && swVal == 0;
         if (indexDoc is null
+            || predownloadDisabled
             || !indexDoc.RootElement.TryGetProperty("predownload", out var pre)
             || pre.ValueKind != JsonValueKind.Object)
         {
@@ -319,14 +714,38 @@ public sealed class KuroPlatformProvider : IPlatformInstallableProvider
 
         string? indexFilePath = null;
         string? baseRel = null;
-        if (pre.TryGetProperty("config", out var cfgEl) && cfgEl.ValueKind == JsonValueKind.Object)
+        string resolvedTier = requestedTier;
+        bool matchedPack = false;
+        if (pre.TryGetProperty("resourcePacks", out var prePacks) && prePacks.ValueKind == JsonValueKind.Object)
+        {
+            string[] probeOrder = [requestedTier, "hd", "uhd", "sd"];
+            foreach (string candidate in probeOrder)
+            {
+                if (prePacks.TryGetProperty(candidate, out var packEl) && packEl.ValueKind == JsonValueKind.Object)
+                {
+                    if (packEl.TryGetProperty("version", out var pv) && !string.IsNullOrWhiteSpace(pv.GetString())) version = pv.GetString()!;
+                    if (packEl.TryGetProperty("indexFile", out var iEl)) indexFilePath = iEl.GetString()?.TrimStart('/');
+                    if (packEl.TryGetProperty("resourcesBasePath", out var rEl) && !string.IsNullOrWhiteSpace(rEl.GetString())) baseRel = rEl.GetString()?.Trim('/');
+                    else if (packEl.TryGetProperty("baseUrl", out var bEl)) baseRel = bEl.GetString()?.Trim('/');
+                    resolvedTier = candidate;
+                    matchedPack = !string.IsNullOrWhiteSpace(indexFilePath) && !string.IsNullOrWhiteSpace(baseRel);
+                    if (matchedPack) break;
+                }
+            }
+        }
+        if (!matchedPack && pre.TryGetProperty("config", out var cfgEl) && cfgEl.ValueKind == JsonValueKind.Object)
         {
             if (cfgEl.TryGetProperty("indexFile", out var iEl)) indexFilePath = iEl.GetString()?.TrimStart('/');
-            if (cfgEl.TryGetProperty("baseUrl", out var bEl)) baseRel = bEl.GetString()?.Trim('/');
+            if (cfgEl.TryGetProperty("resourcesBasePath", out var rEl) && !string.IsNullOrWhiteSpace(rEl.GetString())) baseRel = rEl.GetString()?.Trim('/');
+            else if (cfgEl.TryGetProperty("baseUrl", out var bEl)) baseRel = bEl.GetString()?.Trim('/');
         }
         if (string.IsNullOrWhiteSpace(indexFilePath) && pre.TryGetProperty("indexFile", out var i2))
         {
             indexFilePath = i2.GetString()?.TrimStart('/');
+        }
+        if (string.IsNullOrWhiteSpace(baseRel) && pre.TryGetProperty("resourcesBasePath", out var r2) && !string.IsNullOrWhiteSpace(r2.GetString()))
+        {
+            baseRel = r2.GetString()?.Trim('/');
         }
         if (string.IsNullOrWhiteSpace(baseRel) && pre.TryGetProperty("baseUrl", out var b2))
         {
@@ -359,9 +778,96 @@ public sealed class KuroPlatformProvider : IPlatformInstallableProvider
             items.Add(new PlatformDownloadItem(cleanDest, primary, backups, size, md5));
         }
 
+        string displayLabel = $"{profile.DisplayName} · {GetTierDisplayName(resolvedTier)}";
         return items.Count > 0
-            ? new PlatformInstallPlan(gameId, profile.DisplayName, string.IsNullOrWhiteSpace(version) ? "predownload" : version, PlatformInstallMode.FileManifest, items, IsPredownload: true)
+            ? new PlatformInstallPlan(gameId, displayLabel, string.IsNullOrWhiteSpace(version) ? "predownload" : version, PlatformInstallMode.FileManifest, items, IsPredownload: true)
             : null;
+    }
+
+    private sealed record KuroPatchDiffEntry(string PrimaryUrl, IReadOnlyList<string> BackupUrls, long DiffSize, string? DiffMd5, string? SourceMd5);
+
+    private async Task<Dictionary<string, KuroPatchDiffEntry>?> TryLoadKuroPatchDiffMapAsync(
+        JsonElement packOrConfigEl,
+        string? localVersion,
+        IReadOnlyList<string> cdnBases,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(localVersion)
+            || packOrConfigEl.ValueKind != JsonValueKind.Object
+            || !packOrConfigEl.TryGetProperty("patchConfig", out var patchArr)
+            || patchArr.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        string? patchIndexPath = null;
+        string? patchBaseRel = null;
+        foreach (var entry in patchArr.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object) continue;
+            string? fromVer = entry.TryGetProperty("version", out var vEl) ? vEl.GetString() : null;
+            if (string.Equals(fromVer?.Trim(), localVersion.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                if (entry.TryGetProperty("indexFile", out var iEl)) patchIndexPath = iEl.GetString()?.TrimStart('/');
+                if (entry.TryGetProperty("baseUrl", out var bEl)) patchBaseRel = bEl.GetString()?.Trim('/');
+                break;
+            }
+        }
+        if (string.IsNullOrWhiteSpace(patchIndexPath) || string.IsNullOrWhiteSpace(patchBaseRel))
+        {
+            return null;
+        }
+
+        try
+        {
+            string primaryManifest = $"{cdnBases[0]}/{patchIndexPath}";
+            string? backupManifest = cdnBases.Count > 1 ? $"{cdnBases[1]}/{patchIndexPath}" : null;
+            using var patchDoc = await FetchJsonWithGzipAsync(primaryManifest, backupManifest, cancellationToken).ConfigureAwait(false);
+            if (patchDoc is null || !patchDoc.RootElement.TryGetProperty("resource", out var resArr) || resArr.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+            var map = new Dictionary<string, KuroPatchDiffEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in resArr.EnumerateArray())
+            {
+                string? dest = item.TryGetProperty("dest", out var dEl) ? dEl.GetString()?.TrimStart('/') : null;
+                if (string.IsNullOrWhiteSpace(dest)) continue;
+                // Note: Kuro .krdiff/.krpdiff use Kuro-modified HDIFF19 directory-mode KrDiff (not single-file HDIFF13).
+                // Only match standard single-file .hdiff for Starward.HPatch to avoid wasting bandwidth on guaranteed-to-fail KrDiff downloads.
+                if (!dest.EndsWith(".hdiff", StringComparison.OrdinalIgnoreCase)) continue;
+
+                string targetRel = dest[..dest.LastIndexOf('.')];
+                long diffSize = item.TryGetProperty("size", out var sEl) && sEl.TryGetInt64(out var sv) ? sv : 0;
+                string? diffMd5 = item.TryGetProperty("md5", out var mEl) ? mEl.GetString() : null;
+                string? srcMd5 = item.TryGetProperty("fromMd5", out var fmEl) ? fmEl.GetString() : null;
+                string primary = $"{cdnBases[0]}/{patchBaseRel}/{dest}";
+                var backups = cdnBases.Skip(1).Select(b => $"{b}/{patchBaseRel}/{dest}").ToList();
+                map[targetRel] = new KuroPatchDiffEntry(primary, backups, diffSize, diffMd5, srcMd5);
+            }
+            return map.Count > 0 ? map : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IReadOnlyList<string>? ReadDeleteFilesList(JsonElement root)
+    {
+        if (!root.TryGetProperty("deleteFiles", out var arr) || arr.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+        var list = new List<string>();
+        foreach (var el in arr.EnumerateArray())
+        {
+            string? s = el.ValueKind == JsonValueKind.String ? el.GetString() : null;
+            if (!string.IsNullOrWhiteSpace(s))
+            {
+                list.Add(s.TrimStart('/'));
+            }
+        }
+        return list.Count > 0 ? list : null;
     }
 
     public IReadOnlyDictionary<string, (long Size, string? Md5)>? TryReadLocalManifest(GameId gameId, string installPath)
@@ -424,6 +930,19 @@ public sealed class KuroPlatformProvider : IPlatformInstallableProvider
         return Task.FromResult(ResolveExeSync(profile, installPath));
     }
 
+    public Task<string?> ResolveLaunchArgumentsAsync(GameId gameId, CancellationToken cancellationToken = default)
+    {
+        if (!HandlesGame(gameId))
+        {
+            return Task.FromResult<string?>(null);
+        }
+        // Since Wuthering Waves 3.7.0, launching without -krqlv=<uhd|hd|sd> triggers
+        // Fatal error: [File:Unknown] [Line: 54] kuro: Use launcher to start game!
+        string tier = GetPreferredQualityTier(gameId);
+        string args = GetUseDx11(gameId) ? $"-krqlv={tier} -dx11" : $"-krqlv={tier}";
+        return Task.FromResult<string?>(args);
+    }
+
     private async Task<JsonDocument?> FetchJsonWithGzipAsync(string primaryUrl, string? backupUrl, CancellationToken cancellationToken)
     {
         string?[] urls = backupUrl is not null ? [primaryUrl, backupUrl] : [primaryUrl];
@@ -432,7 +951,10 @@ public sealed class KuroPlatformProvider : IPlatformInstallableProvider
             if (string.IsNullOrWhiteSpace(url)) continue;
             try
             {
-                using var resp = await _httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+                using var resp = await PlatformHttpHelper.SendWithRetryAsync(
+                    _httpClient,
+                    () => new HttpRequestMessage(HttpMethod.Get, url),
+                    cancellationToken).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode) continue;
                 byte[] bytes = await resp.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
                 if (bytes.Length >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B)

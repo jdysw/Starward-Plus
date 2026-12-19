@@ -8,11 +8,21 @@ public sealed partial class PlatformInstallRunner
     {
         try
         {
+            // Merge with existing manifest cache so multi-tier installs (e.g. UHD + HD) keep O(1) skip entries for all tiers
             var map = new Dictionary<string, ManifestCacheEntry>(StringComparer.OrdinalIgnoreCase);
+            if (ReadManifestCache(installDir) is { } existing)
+            {
+                foreach (var kv in existing)
+                {
+                    map[kv.Key] = kv.Value;
+                }
+            }
             foreach (var item in items)
             {
                 string key = item.RelativePath.Replace('\\', '/').TrimStart('/');
-                map[key] = new ManifestCacheEntry(item.Size, item.Md5);
+                long size = item.IsBinaryDiff && item.TargetSize > 0 ? item.TargetSize : item.Size;
+                string? md5 = item.IsBinaryDiff && !string.IsNullOrWhiteSpace(item.TargetMd5) ? item.TargetMd5 : item.Md5;
+                map[key] = new ManifestCacheEntry(size, md5);
             }
             string path = Path.Combine(installDir, ManifestCacheFile);
             await File.WriteAllTextAsync(path, JsonSerializer.Serialize(map), cancellationToken).ConfigureAwait(false);

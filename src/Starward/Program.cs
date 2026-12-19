@@ -50,11 +50,20 @@ public static class Program
 
     private static async Task HandleStartupAsync(string[] args)
     {
-        if (args.Length is 0 || AppConfig.UserDataFolder is null)
+        if (args.Length is 0)
         {
             return;
         }
         string firstArg = args[0].ToLower();
+        if (firstArg is "endfield-launch")
+        {
+            int exitCode = EndfieldDirectLauncher.RunElevatedCli(args);
+            Environment.Exit(exitCode);
+        }
+        if (AppConfig.UserDataFolder is null)
+        {
+            return;
+        }
         IConfiguration config = new ConfigurationBuilder().AddCommandLine(args).Build();
         if (firstArg is "rpc")
         {
