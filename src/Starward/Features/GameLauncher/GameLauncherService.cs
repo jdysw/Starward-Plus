@@ -16,6 +16,7 @@ using Starward.Platforms;
 using Starward.Platforms.Neverness;
 using Starward.Platforms.SilverPalace;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -45,6 +46,8 @@ internal partial class GameLauncherService
     private readonly PlatformRegistry _platformRegistry;
 
     private NevernessNativeGameHost? _nevernessNativeHost;
+
+    private readonly ConcurrentDictionary<GameId, CancellationTokenSource> _restartWatchers = new();
 
 
     public GameLauncherService(ILogger<GameLauncherService> logger,
@@ -516,9 +519,19 @@ internal partial class GameLauncherService
     /// 启动游戏
     /// </summary>
     /// <returns></returns>
-    public async Task<Process?> StartGameAsync(GameId gameId, string? installPath = null, CancellationToken cancellation = default)
+    public Task<Process?> StartGameAsync(GameId gameId, string? installPath = null, CancellationToken cancellation = default)
+    {
+        return StartGameInternalAsync(gameId, installPath, relaunchAttempt: 0, cancellation);
+    }
+
+
+    private async Task<Process?> StartGameInternalAsync(GameId gameId, string? installPath, int relaunchAttempt, CancellationToken cancellation)
     {
         const int ERROR_CANCELLED = 0x000004C7;
+        string? launchInstallPath = installPath;
+        string? patchScanInstallPath = !string.IsNullOrWhiteSpace(installPath) ? installPath : GetGameInstallPath(gameId);
+        DateTime sessionStartUtc = DateTime.UtcNow;
+        GameHotUpdateSnapshot hotUpdateSnapshot = GameHotUpdateSnapshot.Capture(gameId, patchScanInstallPath);
         try
         {
             if (await GetGameProcessAsync(gameId, cancellation) is Process existingProcess)
@@ -535,7 +548,7 @@ internal partial class GameLauncherService
                     && !string.Equals(Path.GetFileName(configuredTool), "SilverPalaceQuickLaunch.exe", StringComparison.OrdinalIgnoreCase);
                 if (!useCustomThirdPartyTool)
                 {
-                    string shipping = SilverPalacePlatformProvider.FindShippingExecutable(installPath ?? GetGameInstallPath(gameId))
+                    string shipping = SilverPalacePlatformProvider.FindShippingExecutable(patchScanInstallPath)
                         ?? throw new InvalidOperationException("未找到白银之城 Shipping 客户端，请检查游戏安装目录。");
                     cancellation.ThrowIfCancellationRequested();
                     string? deviceUdid = AppConfig.SilverPalaceDeviceUdid;
@@ -551,6 +564,7 @@ internal partial class GameLauncherService
                         session.AttachLifetime(game.Id, _logger);
                         _logger.LogInformation("Started Silver Palace (PID: {Pid}).", game.Id);
                         await _playTimeRecorderService.StartProcessToLogAsync(gameId, game.Id, session.SectionName);
+                        AttachHotUpdateRestartWatcher(gameId, launchInstallPath, patchScanInstallPath, game.Id, sessionStartUtc, hotUpdateSnapshot, relaunchAttempt, session.SectionName);
                         return game;
                     }
                     catch
@@ -607,6 +621,7 @@ internal partial class GameLauncherService
                         Interlocked.Exchange(ref _nevernessNativeHost, nativeHost)?.Dispose();
                         _logger.LogInformation("Started Neverness CN directly via native SDK host (PID: {Pid}).", gameProcess.Id);
                         await _playTimeRecorderService.StartProcessToLogAsync(gameId, gameProcess.Id);
+                        AttachHotUpdateRestartWatcher(gameId, launchInstallPath, targetInstallPath, gameProcess.Id, sessionStartUtc, hotUpdateSnapshot, relaunchAttempt);
                         return gameProcess;
                     }
                     catch (OperationCanceledException)
@@ -622,7 +637,9 @@ internal partial class GameLauncherService
                         _logger.LogWarning(ex, "Neverness native CN launch failed; falling back to official NTEGame.exe login host.");
                     }
                 }
-                return await StartNevernessViaOfficialHostAsync(gameId, targetInstallPath, cancellation);
+                Process officialNeverness = await StartNevernessViaOfficialHostAsync(gameId, targetInstallPath, cancellation);
+                AttachHotUpdateRestartWatcher(gameId, launchInstallPath, targetInstallPath, officialNeverness.Id, sessionStartUtc, hotUpdateSnapshot, relaunchAttempt);
+                return officialNeverness;
             }
             if (string.IsNullOrWhiteSpace(exe))
             {
@@ -685,11 +702,17 @@ internal partial class GameLauncherService
             {
                 if (thirdPartyTool || AppConfig.StartGameWithCMD)
                 {
-                    return await _playTimeRecorderService.StartProcessToLogAsync(gameId);
+                    Process? tracked = await _playTimeRecorderService.StartProcessToLogAsync(gameId);
+                    if (tracked is not null)
+                    {
+                        AttachHotUpdateRestartWatcher(gameId, launchInstallPath, patchScanInstallPath, tracked.Id, sessionStartUtc, hotUpdateSnapshot, relaunchAttempt);
+                    }
+                    return tracked;
                 }
                 else
                 {
                     await _playTimeRecorderService.StartProcessToLogAsync(gameId, process.Id);
+                    AttachHotUpdateRestartWatcher(gameId, launchInstallPath, patchScanInstallPath, process.Id, sessionStartUtc, hotUpdateSnapshot, relaunchAttempt);
                     return process;
                 }
             }
@@ -698,6 +721,185 @@ internal partial class GameLauncherService
         {
             // Operation canceled
             _logger.LogInformation("Start game operation canceled.");
+        }
+        return null;
+    }
+
+
+    private void AttachHotUpdateRestartWatcher(
+        GameId gameId,
+        string? launchInstallPath,
+        string? patchScanInstallPath,
+        int initialPid,
+        DateTime sessionStartUtc,
+        GameHotUpdateSnapshot snapshot,
+        int relaunchAttempt,
+        string? lifetimeMapping = null)
+    {
+        var cts = new CancellationTokenSource();
+        if (_restartWatchers.TryGetValue(gameId, out var existing))
+        {
+            try { existing.Cancel(); } catch { }
+            try { existing.Dispose(); } catch { }
+        }
+        _restartWatchers[gameId] = cts;
+
+        _ = Task.Run(() => WatchGameLifecycleForRestartAsync(gameId, launchInstallPath, patchScanInstallPath, initialPid, sessionStartUtc, snapshot, relaunchAttempt, lifetimeMapping, cts.Token));
+    }
+
+
+    private async Task WatchGameLifecycleForRestartAsync(
+        GameId gameId,
+        string? launchInstallPath,
+        string? patchScanInstallPath,
+        int initialPid,
+        DateTime sessionStartUtc,
+        GameHotUpdateSnapshot snapshot,
+        int relaunchAttempt,
+        string? lifetimeMapping,
+        CancellationToken ct)
+    {
+        const int maxAutoRelaunchAttempts = 2;
+        TimeSpan selfRestartWindow = TimeSpan.FromSeconds(4);
+        TimeSpan hotUpdateRecencyWindow = TimeSpan.FromSeconds(90);
+        var seenPids = new HashSet<int> { initialPid };
+        int currentPid = initialPid;
+        DateTime currentStartUtc = sessionStartUtc;
+        GameHotUpdateSnapshot currentSnapshot = snapshot;
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                int? exitCode = await WaitForProcessExitAsync(currentPid, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                DateTime exitUtc = DateTime.UtcNow;
+                _logger.LogInformation("Game {Biz} (PID: {Pid}) exited (ExitCode: {ExitCode}).", gameId.GameBiz, currentPid, exitCode?.ToString() ?? "unavailable");
+
+                // Phase 1: check if the game restarted itself (spawning a replacement process).
+                Process? replacement = await WaitForReplacementGameProcessAsync(gameId, seenPids, selfRestartWindow, ct).ConfigureAwait(false);
+                if (replacement is not null)
+                {
+                    seenPids.Add(replacement.Id);
+                    _logger.LogInformation("Detected restarted game process for {Biz} (Old PID: {OldPid} -> New PID: {NewPid}).", gameId.GameBiz, currentPid, replacement.Id);
+                    await _playTimeRecorderService.StartProcessToLogAsync(gameId, replacement.Id, lifetimeMapping).ConfigureAwait(false);
+                    WeakReferenceMessenger.Default.Send(new GameProcessRestartedMessage(gameId, replacement));
+                    currentPid = replacement.Id;
+                    currentStartUtc = DateTime.UtcNow;
+                    currentSnapshot = GameHotUpdateSnapshot.Capture(gameId, patchScanInstallPath);
+                    continue;
+                }
+
+                // Phase 2: if no self-restarted process appeared after a clean exit immediately following
+                // an in-game hot-update write, automatically relaunch through Starward's native launch path.
+                if (relaunchAttempt < maxAutoRelaunchAttempts
+                    && GameHotUpdateSnapshot.IsEligibleForHotUpdateRelaunch(exitCode)
+                    && currentSnapshot.TryDetectHotUpdateBeforeExit(currentStartUtc, exitUtc, hotUpdateRecencyWindow, out string? changedFile))
+                {
+                    _logger.LogInformation(
+                        "In-game hot-update detected for {Biz} (updated file: {ChangedFile}); relaunching game (attempt {Attempt}/{Max}).",
+                        gameId.GameBiz,
+                        changedFile,
+                        relaunchAttempt + 1,
+                        maxAutoRelaunchAttempts);
+
+                    await Task.Delay(1500, ct).ConfigureAwait(false);
+                    if (ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    // Re-check in case the game spawned its own replacement late.
+                    if (await GetGameProcessAsync(gameId, ct).ConfigureAwait(false) is Process lateReplacement && !seenPids.Contains(lateReplacement.Id))
+                    {
+                        seenPids.Add(lateReplacement.Id);
+                        await _playTimeRecorderService.StartProcessToLogAsync(gameId, lateReplacement.Id, lifetimeMapping).ConfigureAwait(false);
+                        WeakReferenceMessenger.Default.Send(new GameProcessRestartedMessage(gameId, lateReplacement));
+                        currentPid = lateReplacement.Id;
+                        currentStartUtc = DateTime.UtcNow;
+                        currentSnapshot = GameHotUpdateSnapshot.Capture(gameId, patchScanInstallPath);
+                        continue;
+                    }
+
+                    Process? relaunched = await StartGameInternalAsync(gameId, launchInstallPath, relaunchAttempt + 1, CancellationToken.None).ConfigureAwait(false);
+                    if (relaunched is not null)
+                    {
+                        WeakReferenceMessenger.Default.Send(new GameProcessRestartedMessage(gameId, relaunched));
+                    }
+                }
+
+                return;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer launch for the same game.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Hot-update restart watcher failed for {Biz} (PID: {Pid}).", gameId.GameBiz, currentPid);
+        }
+    }
+
+
+    private static async Task<int?> WaitForProcessExitAsync(int pid, CancellationToken ct)
+    {
+        try
+        {
+            using var watched = Process.GetProcessById(pid);
+            await watched.WaitForExitAsync(ct).ConfigureAwait(false);
+            try { return watched.ExitCode; } catch { return null; }
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+        catch (Win32Exception)
+        {
+            // Elevated game process when Starward is non-admin: poll until the PID disappears.
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    using var probe = Process.GetProcessById(pid);
+                    if (probe.HasExited)
+                    {
+                        return null;
+                    }
+                }
+                catch (ArgumentException)
+                {
+                    return null;
+                }
+                catch (Win32Exception)
+                {
+                    // Still running with higher privilege.
+                }
+                await Task.Delay(500, ct).ConfigureAwait(false);
+            }
+            return null;
+        }
+    }
+
+
+    private async Task<Process?> WaitForReplacementGameProcessAsync(GameId gameId, HashSet<int> seenPids, TimeSpan timeout, CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < timeout && !ct.IsCancellationRequested)
+        {
+            try
+            {
+                if (await GetGameProcessAsync(gameId, ct).ConfigureAwait(false) is Process candidate && !seenPids.Contains(candidate.Id))
+                {
+                    return candidate;
+                }
+            }
+            catch { }
+            await Task.Delay(400, ct).ConfigureAwait(false);
         }
         return null;
     }

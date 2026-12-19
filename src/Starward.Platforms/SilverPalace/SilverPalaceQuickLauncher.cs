@@ -298,36 +298,114 @@ public sealed class SilverPalaceQuickLaunchSession : IDisposable
     }
 
     /// <summary>
-    /// Keeps the shared-memory handle alive until the target game process exits, then disposes this session.
+    /// Keeps the shared-memory handle alive until the target game process (and any hot-update
+    /// restarted replacement process spawned within the grace window) exits, then disposes this session.
     /// Uses an independent process handle so callers may safely dispose their own <see cref="Process"/> instance.
     /// </summary>
     public void AttachLifetime(int processId, ILogger? logger = null)
     {
         _ = Task.Run(async () =>
         {
+            const int relaunchGraceMs = 12_000;
+            const int pollIntervalMs = 250;
+            int currentSessionId = Process.GetCurrentProcess().SessionId;
+            var seenPids = new HashSet<int> { processId };
+            int currentPid = processId;
+
             try
             {
-                using var watched = Process.GetProcessById(processId);
-                await watched.WaitForExitAsync().ConfigureAwait(false);
-            }
-            catch (ArgumentException)
-            {
-                // Process already exited.
-            }
-            catch (Exception ex)
-            {
-                logger?.LogDebug(ex, "Unable to watch Silver Palace process {Pid} exit; holding shared memory briefly before cleanup.", processId);
-                try
+                while (Volatile.Read(ref _disposed) == 0)
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(60)).ConfigureAwait(false);
+                    try
+                    {
+                        using var watched = Process.GetProcessById(currentPid);
+                        await watched.WaitForExitAsync().ConfigureAwait(false);
+                        int? exitCode = null;
+                        try { exitCode = watched.ExitCode; } catch { }
+                        logger?.LogInformation("Silver Palace process {Pid} exited (ExitCode: {ExitCode}).", currentPid, exitCode?.ToString() ?? "unavailable");
+                    }
+                    catch (ArgumentException)
+                    {
+                        // Process already exited.
+                    }
+                    catch (Exception ex)
+                    {
+                        logger?.LogDebug(ex, "Unable to watch Silver Palace process {Pid} exit; holding shared memory briefly before cleanup.", currentPid);
+                        try
+                        {
+                            await Task.Delay(TimeSpan.FromSeconds(60)).ConfigureAwait(false);
+                        }
+                        catch { }
+                        break;
+                    }
+
+                    // Hold the shared-memory section briefly after exit so an in-game hot-update
+                    // self-restart reusing the inherited -Key=<section> argument can still open it.
+                    int? replacementPid = await WaitForReplacementProcessAsync(seenPids, currentSessionId, relaunchGraceMs, pollIntervalMs).ConfigureAwait(false);
+                    if (replacementPid is int nextPid)
+                    {
+                        seenPids.Add(nextPid);
+                        logger?.LogInformation("Silver Palace restarted (Old PID: {OldPid} -> New PID: {NewPid}); keeping shared memory {Section} alive.", currentPid, nextPid, SectionName);
+                        currentPid = nextPid;
+                        continue;
+                    }
+
+                    break;
                 }
-                catch { }
             }
             finally
             {
                 Dispose();
             }
         });
+    }
+
+    private static async Task<int?> WaitForReplacementProcessAsync(
+        HashSet<int> seenPids,
+        int currentSessionId,
+        int graceMs,
+        int pollIntervalMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < graceMs)
+        {
+            try
+            {
+                var candidates = Process.GetProcessesByName(SilverPalacePlatformProvider.ShippingProcessName);
+                try
+                {
+                    foreach (var p in candidates)
+                    {
+                        try
+                        {
+                            if (!seenPids.Contains(p.Id) && p.SessionId == currentSessionId && !p.HasExited)
+                            {
+                                return p.Id;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                finally
+                {
+                    foreach (var p in candidates)
+                    {
+                        p.Dispose();
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                await Task.Delay(pollIntervalMs).ConfigureAwait(false);
+            }
+            catch
+            {
+                break;
+            }
+        }
+        return null;
     }
 
     public void Dispose()

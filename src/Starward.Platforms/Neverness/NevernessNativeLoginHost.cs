@@ -175,6 +175,7 @@ public sealed class NevernessNativeGameHost : IDisposable
     public const string RequiredGameArguments = "/Game/LoginAndCreate/Map/Updater/Updater_P -SAVEWINPOS=1";
 
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly object _sessionSync = new();
     private readonly ProbeEnvironment _context;
     private readonly NamedPipeServerStream _pipe;
     private readonly string _logRoot;
@@ -183,6 +184,7 @@ public sealed class NevernessNativeGameHost : IDisposable
     private readonly Func<string, Task>? _onFallbackToOfficialRequested;
     private readonly ILogger? _logger;
     private NteCnSdkCompatibility _compatibility;
+    private CancellationTokenSource? _sessionCts;
     private ProbeAuthenticationClient? _authentication;
     private ProbePreLoginClient? _preLogin;
     private ProbeLoginAdmission? _admission;
@@ -192,6 +194,7 @@ public sealed class NevernessNativeGameHost : IDisposable
     private Task _loginTask = Task.CompletedTask;
     private Task _stdoutTask = Task.CompletedTask;
     private Task _stderrTask = Task.CompletedTask;
+    private string? _gameInstallRoot;
     private int _gamePid;
     private int _fallbackTriggered;
     private int _disposed;
@@ -355,14 +358,23 @@ public sealed class NevernessNativeGameHost : IDisposable
     private void BeginServing(Process game)
     {
         int gamePid = game.Id;
-        _gamePid = gamePid;
+        Volatile.Write(ref _gamePid, gamePid);
+        try
+        {
+            string? exePath = game.MainModule?.FileName;
+            if (!string.IsNullOrWhiteSpace(exePath))
+            {
+                _gameInstallRoot = Path.GetDirectoryName(exePath);
+            }
+        }
+        catch { }
         _stdoutTask = DiscardAsync(game.StandardOutput, _lifetime.Token);
         _stderrTask = DiscardAsync(game.StandardError, _lifetime.Token);
-        _pipeTask = Task.Run(() => ServePipeAsync(gamePid), _lifetime.Token);
+        _pipeTask = Task.Run(ServePipeAsync, _lifetime.Token);
         _ = WatchExitAsync(gamePid);
     }
 
-    private async Task ServePipeAsync(int clientId)
+    private async Task ServePipeAsync()
     {
         string? application = null;
         while (!_lifetime.IsCancellationRequested)
@@ -382,6 +394,7 @@ public sealed class NevernessNativeGameHost : IDisposable
 
             try
             {
+                int clientId = Volatile.Read(ref _gamePid);
                 if (!ProbeNative.GetNamedPipeClientProcessId(_pipe.SafePipeHandle, out uint peer) || peer != clientId)
                 {
                     _logger?.LogWarning("Rejected unexpected Neverness SDK pipe peer PID {PeerPid} (expected {ExpectedPid}).", peer, clientId);
@@ -390,6 +403,12 @@ public sealed class NevernessNativeGameHost : IDisposable
 
                 while (_pipe.IsConnected && !_lifetime.IsCancellationRequested)
                 {
+                    int activePid = Volatile.Read(ref _gamePid);
+                    if (activePid != clientId)
+                    {
+                        break;
+                    }
+
                     byte[] buffer = new byte[65536];
                     try
                     {
@@ -418,13 +437,13 @@ public sealed class NevernessNativeGameHost : IDisposable
                         }
 
                         uint operation = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(4));
-                        if (operation == 1000 && count == 796 && BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(12)) == clientId)
+                        if (operation == 1000 && count == 796 && BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(12)) == activePid)
                         {
                             application = Encoding.Unicode.GetString(buffer, 18, 64).Split('\0')[0];
                             byte[] response = _context.CreateAcknowledgement(buffer.AsSpan(0, count));
                             await _pipe.WriteAsync(response, _lifetime.Token).ConfigureAwait(false);
                             await _pipe.FlushAsync(_lifetime.Token).ConfigureAwait(false);
-                            _logger?.LogInformation("Neverness native SDK environment handshake acknowledged for PID {Pid}.", clientId);
+                            _logger?.LogInformation("Neverness native SDK environment handshake acknowledged for PID {Pid}.", activePid);
                         }
                         else if (operation == 0 && _authentication is null)
                         {
@@ -434,43 +453,52 @@ public sealed class NevernessNativeGameHost : IDisposable
                             }
                             using NteSdkRegistration registration = NteSdkProtocol.ReadRegistration(
                                 buffer.AsSpan(0, count),
-                                clientId,
+                                activePid,
                                 _compatibility.ExpectedProtocol);
-                            _compatibility = _compatibility with { ExpectedProtocol = registration.Protocol };
-                            _callback = ProbeCallbackTransport.FromRegistration(registration, _context.WindowHandle);
-                            _ = ProbeBootConfig.Inspect(
-                                _compatibility,
-                                registration,
-                                application,
-                                inspectWithApplicationKey: (configuration, key) =>
-                                {
-                                    _authentication = new ProbeAuthenticationClient(
-                                        configuration,
-                                        _ => { },
-                                        installedVersion: _context.InstalledVersion,
-                                        applicationKeyTail: key.Span,
-                                        sessionPath: _sessionPath);
-                                    return new { captured = true };
-                                });
-                            if (_authentication is null)
+                            CancellationToken sessionToken;
+                            lock (_sessionSync)
                             {
-                                throw new InvalidDataException("Neverness authentication context unavailable.");
+                                _compatibility = _compatibility with { ExpectedProtocol = registration.Protocol };
+                                _callback = ProbeCallbackTransport.FromRegistration(registration, _context.WindowHandle);
+                                _ = ProbeBootConfig.Inspect(
+                                    _compatibility,
+                                    registration,
+                                    application,
+                                    inspectWithApplicationKey: (configuration, key) =>
+                                    {
+                                        _authentication = new ProbeAuthenticationClient(
+                                            configuration,
+                                            _ => { },
+                                            installedVersion: _context.InstalledVersion,
+                                            applicationKeyTail: key.Span,
+                                            sessionPath: _sessionPath);
+                                        return new { captured = true };
+                                    });
+                                if (_authentication is null)
+                                {
+                                    throw new InvalidDataException("Neverness authentication context unavailable.");
+                                }
+                                _preLogin = _authentication.CreatePreLoginClient(registration);
+                                _admission = new ProbeLoginAdmission(_preLogin, _ => { });
+                                var callback = _callback;
+                                _queries = new ProbeAntifatigueQueries(
+                                    _admission,
+                                    activePid,
+                                    (response, request, token) => Task.Run(() => callback.Send(response, request, token), token),
+                                    _ => { });
+                                try { _sessionCts?.Cancel(); } catch { }
+                                try { _sessionCts?.Dispose(); } catch { }
+                                _sessionCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+                                sessionToken = _sessionCts.Token;
                             }
-                            _preLogin = _authentication.CreatePreLoginClient(registration);
-                            _admission = new ProbeLoginAdmission(_preLogin, _ => { });
-                            _queries = new ProbeAntifatigueQueries(
-                                _admission,
-                                clientId,
-                                (response, request, token) => Task.Run(() => _callback.Send(response, request, token), token),
-                                _ => { });
-                            _logger?.LogInformation("Neverness native SDK registration complete (protocol {Version}).", registration.Protocol.Version);
-                            _loginTask = Task.Run(RunLoginLoopAsync, _lifetime.Token);
+                            _logger?.LogInformation("Neverness native SDK registration complete for PID {Pid} (protocol {Version}).", activePid, registration.Protocol.Version);
+                            _loginTask = Task.Run(() => RunLoginLoopAsync(sessionToken), sessionToken);
                         }
-                        else if (operation == 40 && _queries is not null)
+                        else if (operation == 40 && _queries is { } queries)
                         {
                             try
                             {
-                                await _queries.HandleAsync(buffer.AsMemory(0, count), _lifetime.Token).ConfigureAwait(false);
+                                await queries.HandleAsync(buffer.AsMemory(0, count), _lifetime.Token).ConfigureAwait(false);
                             }
                             catch (ProbeAuthenticationException ex)
                             {
@@ -520,47 +548,61 @@ public sealed class NevernessNativeGameHost : IDisposable
         }
     }
 
-    private async Task RunLoginLoopAsync()
+    private async Task RunLoginLoopAsync(CancellationToken sessionToken)
     {
         try
         {
-            while (!_lifetime.IsCancellationRequested)
+            while (!sessionToken.IsCancellationRequested)
             {
-                await _context.WaitForNextLoginRequestAsync(_lifetime.Token).ConfigureAwait(false);
+                await _context.WaitForNextLoginRequestAsync(sessionToken).ConfigureAwait(false);
+                ProbeAuthenticationClient? authentication;
+                ProbeLoginAdmission? admission;
+                ProbeCallbackTransport? callback;
+                lock (_sessionSync)
+                {
+                    authentication = _authentication;
+                    admission = _admission;
+                    callback = _callback;
+                }
+                if (authentication is null || admission is null || callback is null)
+                {
+                    _context.CompleteLoginRequest();
+                    break;
+                }
                 _logger?.LogInformation("Neverness game requested CN login.");
-                await _admission!.ResetAsync(_lifetime.Token).ConfigureAwait(false);
+                await admission.ResetAsync(sessionToken).ConfigureAwait(false);
                 bool consumed = false;
                 try
                 {
                     var session = new NevernessLoginSession(
-                        _authentication!,
+                        authentication,
                         deliverAsync: async (game, channel, token) =>
                         {
-                            await _admission.AuthorizeAndDeliverAsync(game, async () =>
+                            await admission.AuthorizeAndDeliverAsync(game, async () =>
                             {
                                 using ProbeLoginSequence sequence = ProbeLoginSequence.EncodeCurrentBridge(
                                     game,
                                     channel,
-                                    _authentication!.Platform,
-                                    _authentication.ChannelId,
+                                    authentication.Platform,
+                                    authentication.ChannelId,
                                     Environment.ProcessId);
                                 _context.CompleteLoginRequest();
                                 consumed = true;
-                                await Task.Run(() => _callback!.Send(sequence, token), token).ConfigureAwait(false);
+                                await Task.Run(() => callback.Send(sequence, token), token).ConfigureAwait(false);
                             }, token).ConfigureAwait(false);
                         },
-                        resetAdmissionAsync: token => _admission.ResetAsync(token),
+                        resetAdmissionAsync: token => admission.ResetAsync(token),
                         requestOfficialFallbackAsync: _onFallbackToOfficialRequested is null ? null : TriggerOfficialFallbackAsync,
                         sessionPath: _sessionPath,
                         logger: _logger);
 
-                    bool autoSignedIn = await session.TryAutoSignInAsync(_lifetime.Token).ConfigureAwait(false);
+                    bool autoSignedIn = await session.TryAutoSignInAsync(sessionToken).ConfigureAwait(false);
                     if (!autoSignedIn)
                     {
-                        await _onLoginRequested(session, _lifetime.Token).ConfigureAwait(false);
+                        await _onLoginRequested(session, sessionToken).ConfigureAwait(false);
                     }
                 }
-                catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+                catch (OperationCanceledException) when (sessionToken.IsCancellationRequested)
                 {
                     break;
                 }
@@ -577,9 +619,36 @@ public sealed class NevernessNativeGameHost : IDisposable
                 }
             }
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        catch (OperationCanceledException) when (sessionToken.IsCancellationRequested)
         {
         }
+    }
+
+    private void RebindForReplacementProcess(int nextPid)
+    {
+        lock (_sessionSync)
+        {
+            try { _sessionCts?.Cancel(); } catch { }
+            try { _sessionCts?.Dispose(); } catch { }
+            _sessionCts = null;
+            try { _admission?.Dispose(); } catch { }
+            try { _preLogin?.Dispose(); } catch { }
+            try { _authentication?.Dispose(); } catch { }
+            _admission = null;
+            _preLogin = null;
+            _authentication = null;
+            _queries = null;
+            _callback = null;
+            Volatile.Write(ref _gamePid, nextPid);
+        }
+        try
+        {
+            if (_pipe.IsConnected)
+            {
+                _pipe.Disconnect();
+            }
+        }
+        catch { }
     }
 
     private Task TriggerOfficialFallbackAsync(string reason)
@@ -624,23 +693,111 @@ public sealed class NevernessNativeGameHost : IDisposable
 
     private async Task WatchExitAsync(int processId)
     {
+        const int relaunchGraceMs = 8_000;
+        const int pollIntervalMs = 250;
+        int currentSessionId = Process.GetCurrentProcess().SessionId;
+        var seenPids = new HashSet<int> { processId };
+        int currentPid = processId;
+
         try
         {
-            using var watched = Process.GetProcessById(processId);
-            await watched.WaitForExitAsync().ConfigureAwait(false);
-        }
-        catch (ArgumentException)
-        {
-            // Already exited.
-        }
-        catch (Exception ex)
-        {
-            _logger?.LogDebug(ex, "Failed to watch Neverness process {Pid} exit.", processId);
+            while (!_lifetime.IsCancellationRequested)
+            {
+                try
+                {
+                    using var watched = Process.GetProcessById(currentPid);
+                    await watched.WaitForExitAsync().ConfigureAwait(false);
+                }
+                catch (ArgumentException)
+                {
+                    // Already exited.
+                }
+                catch (Exception ex)
+                {
+                    _logger?.LogDebug(ex, "Failed to watch Neverness process {Pid} exit.", currentPid);
+                    break;
+                }
+
+                int? replacementPid = await WaitForReplacementGameProcessAsync(seenPids, currentSessionId, _gameInstallRoot, relaunchGraceMs, pollIntervalMs).ConfigureAwait(false);
+                if (replacementPid is int nextPid)
+                {
+                    seenPids.Add(nextPid);
+                    RebindForReplacementProcess(nextPid);
+                    _logger?.LogInformation("Neverness game process restarted (Old PID: {OldPid} -> New PID: {NewPid}); rebound native SDK session to new PID.", currentPid, nextPid);
+                    currentPid = nextPid;
+                    continue;
+                }
+
+                break;
+            }
         }
         finally
         {
             Dispose();
         }
+    }
+
+    private static async Task<int?> WaitForReplacementGameProcessAsync(
+        HashSet<int> seenPids,
+        int currentSessionId,
+        string? expectedInstallRoot,
+        int graceMs,
+        int pollIntervalMs)
+    {
+        string[] processNames = ["HTGame", "HT-Win64-Shipping"];
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < graceMs)
+        {
+            foreach (string procName in processNames)
+            {
+                try
+                {
+                    var candidates = Process.GetProcessesByName(procName);
+                    try
+                    {
+                        foreach (var p in candidates)
+                        {
+                            try
+                            {
+                                if (seenPids.Contains(p.Id) || p.SessionId != currentSessionId || p.HasExited)
+                                {
+                                    continue;
+                                }
+                                if (!string.IsNullOrWhiteSpace(expectedInstallRoot))
+                                {
+                                    string? candidateDir = Path.GetDirectoryName(p.MainModule?.FileName);
+                                    if (string.IsNullOrWhiteSpace(candidateDir)
+                                        || !candidateDir.StartsWith(expectedInstallRoot, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        continue;
+                                    }
+                                }
+                                return p.Id;
+                            }
+                            catch { }
+                        }
+                    }
+                    finally
+                    {
+                        foreach (var p in candidates)
+                        {
+                            p.Dispose();
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            try
+            {
+                await Task.Delay(pollIntervalMs).ConfigureAwait(false);
+            }
+            catch
+            {
+                break;
+            }
+        }
+        return null;
     }
 
     private static async Task DiscardAsync(StreamReader reader, CancellationToken token)
@@ -669,6 +826,8 @@ public sealed class NevernessNativeGameHost : IDisposable
             return;
         }
         try { _lifetime.Cancel(); } catch { }
+        try { _sessionCts?.Cancel(); } catch { }
+        try { _sessionCts?.Dispose(); } catch { }
         try { _pipe.Dispose(); } catch { }
         try { _admission?.Dispose(); } catch { }
         try { _preLogin?.Dispose(); } catch { }
