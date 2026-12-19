@@ -1,12 +1,12 @@
 {
-  "version": "0.19.6.4",
+  "version": "0.19.6.5",
   "description": "Starward+ — Multi-platform WinUI 3 game launcher based on Starward (miHoYo, Kuro, Hypergryph, Manjuu, Neverness, Silver Palace & custom local PC games).",
   "homepage": "https://github.com/jdysw/Starward-Plus",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/jdysw/Starward-Plus/releases/download/v0.19.6.4/StarwardPlus-0.19.6.4-win-x64.zip",
-      "hash": "1a6462c62603b4b472abd83a35e5853222a8e6710d7fb37fccd8e5df24cb1569"
+      "url": "https://github.com/jdysw/Starward-Plus/releases/download/v0.19.6.5/StarwardPlus-0.19.6.5-win-x64.zip",
+      "hash": "9ed96f0e3f05ffa38c02a5506475c76957d522aa4585ac119efa5f9013cb2139"
     }
   },
   "bin": "Starward.exe",

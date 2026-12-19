@@ -1,14 +1,14 @@
 {
-  "version": "0.19.6.4",
-  "tag": "v0.19.6.4",
+  "version": "0.19.6.5",
+  "tag": "v0.19.6.5",
   "architecture": "X64",
   "install_type": "Portable",
-  "build_time": "2026-12-18T22:13:00Z",
+  "build_time": "2026-12-19T15:06:22Z",
   "prerelease": false,
   "disable_auto_update": false,
-  "release_url": "https://github.com/jdysw/Starward-Plus",
-  "package_url": "https://github.com/jdysw/Starward-Plus/releases/download/v0.19.6.4/StarwardPlus-0.19.6.4-win-x64.zip",
-  "package_size": 0,
-  "package_hash": "1a6462c62603b4b472abd83a35e5853222a8e6710d7fb37fccd8e5df24cb1569",
-  "release_notes": "## Starward+ v0.19.6.4\n\n- 支持异环国服原生登录与白银之城直启，修复异环资源更新并优化背景和公告加载。"
+  "release_url": "https://github.com/jdysw/Starward-Plus/releases/tag/v0.19.6.5",
+  "package_url": "https://github.com/jdysw/Starward-Plus/releases/download/v0.19.6.5/StarwardPlus-0.19.6.5-win-x64.zip",
+  "package_size": 123545993,
+  "package_hash": "9ed96f0e3f05ffa38c02a5506475c76957d522aa4585ac119efa5f9013cb2139",
+  "release_notes": "## Starward+ v0.19.6.5\r\n\r\n### 更新内容\r\n- feat(update): add GitHub Actions self-update with default GitHub proxy, Scoop compat, and README update (0e3c6288)\n- feat(gacha/zzz): add display-only merged view for local and official stats (7b46faa8)\n- feat(gacha/zzz): support syncing official all-time signal search stats (2ea7e913)\n- feat(backup): 支持多目标数据库备份、恢复与可选截图上传 (66923ead)\n- feat: 扩展其他游戏的抽卡记录、实时便笺、战绩和公告，改善托盘兼容性 (18a923a6)\r\n\r\n### 安装 / 更新方式\r\n- **应用内自动更新（便携版）**：打开「设置 -> 关于 -> 检查更新」（默认启用 GitHub 代理加速）\r\n- **Scoop 更新**：\r\n  ```powershell\r\n  scoop update starward-plus\r\n  ```\r\n- **Scoop 首次安装**：\r\n  ```powershell\r\n  scoop install https://raw.githubusercontent.com/jdysw/Starward-Plus/refs/heads/main/scoop/starward-plus.json\r\n  ```\r\n- **便携版手动安装**：下载 `StarwardPlus-0.19.6.5-win-x64.zip` 解压后运行 `Starward.exe`\r\n\r\n### SHA256\r\n`9ed96f0e3f05ffa38c02a5506475c76957d522aa4585ac119efa5f9013cb2139`"
 }

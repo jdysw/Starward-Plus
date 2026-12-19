@@ -1,7 +1,7 @@
 #!/usr/bin/env pwsh
 #Requires -Version 7.0
 param(
-    [string]$Version = "0.19.6.4",
+    [string]$Version = "0.19.6.5",
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
     [string]$DownloadUrl = ""
