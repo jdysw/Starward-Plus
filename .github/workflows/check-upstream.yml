@@ -1,0 +1,22 @@
+name: Check Starward upstream
+on:
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare main with Scighost/Starward
+        shell: pwsh
+        run: ./scripts/Check-Upstream.ps1

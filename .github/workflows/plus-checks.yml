@@ -1,0 +1,45 @@
+name: Plus checks
+on:
+  push:
+    branches: [main, 'feat/**', 'fix/**', 'refactor/**', 'sync/**', 'pr/**', 'dev/**']
+  pull_request:
+    branches: [main, 'dev/**']
+  workflow_dispatch:
+    inputs:
+      upstream_branch:
+        description: Optional clean pr/* branch in this fork
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plus-checks-${{ github.event.pull_request.number || github.ref }}-${{ inputs.upstream_branch }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 40
+    steps:
+      - name: Validate manual branch
+        if: inputs.upstream_branch != ''
+        env:
+          BRANCH: ${{ inputs.upstream_branch }}
+        run: |
+          if ($env:BRANCH -cnotmatch '^pr/[a-zA-Z0-9._/-]+$') { throw 'Expected pr/*' }
+          git check-ref-format --branch $env:BRANCH
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.upstream_branch || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Run offline platform checks
+        if: inputs.upstream_branch == ''
+        run: dotnet run --project tests/Plus.Regression -c Release
+      - name: Compile x64 (main and PRs already have the Build matrix)
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref != 'refs/heads/main')
+        run: dotnet build src/Starward/Starward.csproj -c Debug -p:Platform=x64 -r win-x64
