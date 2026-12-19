@@ -135,7 +135,7 @@ internal sealed class GameHotUpdateSnapshot
         var result = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        void AddIfExists(string? path)
+        void AddCandidate(string? path)
         {
             if (string.IsNullOrWhiteSpace(path))
             {
@@ -144,7 +144,7 @@ internal sealed class GameHotUpdateSnapshot
             try
             {
                 string full = Path.GetFullPath(path);
-                if (Directory.Exists(full) && seen.Add(full))
+                if (seen.Add(full))
                 {
                     result.Add(full);
                 }
@@ -158,17 +158,17 @@ internal sealed class GameHotUpdateSnapshot
         {
             if (!string.IsNullOrWhiteSpace(installPath))
             {
-                AddIfExists(Path.Combine(installPath, "SilverPalace", "Content", "Paks"));
-                AddIfExists(Path.Combine(installPath, "SilverPalace", "Saved", "PersistentDownloadDir"));
-                AddIfExists(Path.Combine(installPath, "SilverPalace", "Saved", "Paks"));
-                AddIfExists(Path.Combine(installPath, "SilverPalace", "Saved", "Patch"));
-                AddIfExists(Path.Combine(installPath, "Silver Palace", "SilverPalace", "Content", "Paks"));
-                AddIfExists(Path.Combine(installPath, "Silver Palace", "SilverPalace", "Saved", "PersistentDownloadDir"));
+                AddCandidate(Path.Combine(installPath, "SilverPalace", "Content", "Paks"));
+                AddCandidate(Path.Combine(installPath, "SilverPalace", "Saved", "PersistentDownloadDir"));
+                AddCandidate(Path.Combine(installPath, "SilverPalace", "Saved", "Paks"));
+                AddCandidate(Path.Combine(installPath, "SilverPalace", "Saved", "Patch"));
+                AddCandidate(Path.Combine(installPath, "Silver Palace", "SilverPalace", "Content", "Paks"));
+                AddCandidate(Path.Combine(installPath, "Silver Palace", "SilverPalace", "Saved", "PersistentDownloadDir"));
             }
             if (!string.IsNullOrWhiteSpace(localAppData))
             {
-                AddIfExists(Path.Combine(localAppData, "SilverPalace", "Saved", "PersistentDownloadDir"));
-                AddIfExists(Path.Combine(localAppData, "SilverPalace", "Saved", "Paks"));
+                AddCandidate(Path.Combine(localAppData, "SilverPalace", "Saved", "PersistentDownloadDir"));
+                AddCandidate(Path.Combine(localAppData, "SilverPalace", "Saved", "Paks"));
             }
             return result;
         }
@@ -177,10 +177,10 @@ internal sealed class GameHotUpdateSnapshot
         {
             if (!string.IsNullOrWhiteSpace(installPath))
             {
-                AddIfExists(Path.Combine(installPath, "Client", "Content", "Paks"));
-                AddIfExists(Path.Combine(installPath, "Client", "Saved", "PersistentDownloadDir"));
-                AddIfExists(Path.Combine(installPath, "Client", "Saved", "Paks"));
-                AddIfExists(Path.Combine(installPath, "Client", "Saved", "Patch"));
+                AddCandidate(Path.Combine(installPath, "Client", "Content", "Paks"));
+                AddCandidate(Path.Combine(installPath, "Client", "Saved", "PersistentDownloadDir"));
+                AddCandidate(Path.Combine(installPath, "Client", "Saved", "Paks"));
+                AddCandidate(Path.Combine(installPath, "Client", "Saved", "Patch"));
             }
             return result;
         }
@@ -189,14 +189,14 @@ internal sealed class GameHotUpdateSnapshot
         {
             if (!string.IsNullOrWhiteSpace(installPath))
             {
-                AddIfExists(Path.Combine(installPath, "HTGame", "Content", "Paks"));
-                AddIfExists(Path.Combine(installPath, "HTGame", "Saved", "PersistentDownloadDir"));
-                AddIfExists(Path.Combine(installPath, "Client", "WindowsNoEditor", "HT", "Content", "Paks"));
-                AddIfExists(Path.Combine(installPath, "Client", "WindowsNoEditor", "HT", "Saved", "PersistentDownloadDir"));
+                AddCandidate(Path.Combine(installPath, "HTGame", "Content", "Paks"));
+                AddCandidate(Path.Combine(installPath, "HTGame", "Saved", "PersistentDownloadDir"));
+                AddCandidate(Path.Combine(installPath, "Client", "WindowsNoEditor", "HT", "Content", "Paks"));
+                AddCandidate(Path.Combine(installPath, "Client", "WindowsNoEditor", "HT", "Saved", "PersistentDownloadDir"));
             }
             if (!string.IsNullOrWhiteSpace(localAppData))
             {
-                AddIfExists(Path.Combine(localAppData, "HT", "Saved", "PersistentDownloadDir"));
+                AddCandidate(Path.Combine(localAppData, "HT", "Saved", "PersistentDownloadDir"));
             }
             return result;
         }
@@ -208,14 +208,14 @@ internal sealed class GameHotUpdateSnapshot
             {
                 foreach (string subDir in Directory.EnumerateDirectories(installPath, "*_Data", SearchOption.TopDirectoryOnly))
                 {
-                    AddIfExists(Path.Combine(subDir, "Persistent"));
+                    AddCandidate(Path.Combine(subDir, "Persistent"));
                 }
             }
             catch { }
 
             // Generic Unreal Engine layout fallback
-            AddIfExists(Path.Combine(installPath, "Content", "Paks"));
-            AddIfExists(Path.Combine(installPath, "Saved", "PersistentDownloadDir"));
+            AddCandidate(Path.Combine(installPath, "Content", "Paks"));
+            AddCandidate(Path.Combine(installPath, "Saved", "PersistentDownloadDir"));
         }
 
         return result;
@@ -223,6 +223,10 @@ internal sealed class GameHotUpdateSnapshot
 
     private static void ScanDirectory(string directory, Dictionary<string, FileStamp> target)
     {
+        if (!Directory.Exists(directory))
+        {
+            return;
+        }
         int count = 0;
         try
         {
