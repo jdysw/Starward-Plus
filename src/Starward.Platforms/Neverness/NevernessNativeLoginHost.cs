@@ -624,23 +624,100 @@ public sealed class NevernessNativeGameHost : IDisposable
 
     private async Task WatchExitAsync(int processId)
     {
+        const int relaunchGraceMs = 8_000;
+        const int pollIntervalMs = 250;
+        int currentSessionId = Process.GetCurrentProcess().SessionId;
+        var seenPids = new HashSet<int> { processId };
+        int currentPid = processId;
+
         try
         {
-            using var watched = Process.GetProcessById(processId);
-            await watched.WaitForExitAsync().ConfigureAwait(false);
-        }
-        catch (ArgumentException)
-        {
-            // Already exited.
-        }
-        catch (Exception ex)
-        {
-            _logger?.LogDebug(ex, "Failed to watch Neverness process {Pid} exit.", processId);
+            while (!_lifetime.IsCancellationRequested)
+            {
+                try
+                {
+                    using var watched = Process.GetProcessById(currentPid);
+                    await watched.WaitForExitAsync().ConfigureAwait(false);
+                }
+                catch (ArgumentException)
+                {
+                    // Already exited.
+                }
+                catch (Exception ex)
+                {
+                    _logger?.LogDebug(ex, "Failed to watch Neverness process {Pid} exit.", currentPid);
+                    break;
+                }
+
+                int? replacementPid = await WaitForReplacementGameProcessAsync(seenPids, currentSessionId, relaunchGraceMs, pollIntervalMs).ConfigureAwait(false);
+                if (replacementPid is int nextPid)
+                {
+                    seenPids.Add(nextPid);
+                    _gamePid = nextPid;
+                    _logger?.LogInformation("Neverness game process restarted (Old PID: {OldPid} -> New PID: {NewPid}); keeping native login host alive.", currentPid, nextPid);
+                    currentPid = nextPid;
+                    continue;
+                }
+
+                break;
+            }
         }
         finally
         {
             Dispose();
         }
+    }
+
+    private static async Task<int?> WaitForReplacementGameProcessAsync(
+        HashSet<int> seenPids,
+        int currentSessionId,
+        int graceMs,
+        int pollIntervalMs)
+    {
+        string[] processNames = ["HTGame", "HT-Win64-Shipping"];
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < graceMs)
+        {
+            foreach (string procName in processNames)
+            {
+                try
+                {
+                    var candidates = Process.GetProcessesByName(procName);
+                    try
+                    {
+                        foreach (var p in candidates)
+                        {
+                            try
+                            {
+                                if (!seenPids.Contains(p.Id) && p.SessionId == currentSessionId && !p.HasExited)
+                                {
+                                    return p.Id;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    finally
+                    {
+                        foreach (var p in candidates)
+                        {
+                            p.Dispose();
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            try
+            {
+                await Task.Delay(pollIntervalMs).ConfigureAwait(false);
+            }
+            catch
+            {
+                break;
+            }
+        }
+        return null;
     }
 
     private static async Task DiscardAsync(StreamReader reader, CancellationToken token)

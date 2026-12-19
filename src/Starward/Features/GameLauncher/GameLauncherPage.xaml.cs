@@ -66,6 +66,7 @@ public sealed partial class GameLauncherPage : PageBase
         WeakReferenceMessenger.Default.Register<MainWindowStateChangedMessage>(this, OnMainWindowStateChanged);
         WeakReferenceMessenger.Default.Register<RemovableStorageDeviceChangedMessage>(this, OnRemovableStorageDeviceChanged);
         WeakReferenceMessenger.Default.Register<GameInstallTaskStartedMessage>(this, OnGameInstallTaskStarted);
+        WeakReferenceMessenger.Default.Register<GameProcessRestartedMessage>(this, OnGameProcessRestarted);
     }
 
 
@@ -498,6 +499,28 @@ public sealed partial class GameLauncherPage : PageBase
             CheckGameVersion();
         }
         catch { }
+    }
+
+
+    private void OnGameProcessRestarted(object _, GameProcessRestartedMessage message)
+    {
+        if (message.GameId != CurrentGameId)
+        {
+            return;
+        }
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            try
+            {
+                if (!message.Process.HasExited)
+                {
+                    GameState = GameState.GameIsRunning;
+                    GameProcess = message.Process;
+                    RunningGameTime = TimeSpanToString(DateTime.Now - message.Process.StartTime);
+                }
+            }
+            catch { }
+        });
     }
 
 
