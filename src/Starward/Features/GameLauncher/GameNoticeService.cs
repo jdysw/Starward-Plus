@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 
 namespace Starward.Features.GameLauncher;
 
-internal class GameNoticeService
+internal partial class GameNoticeService
 {
 
 
@@ -59,29 +59,6 @@ internal class GameNoticeService
         }
         return await _gameNoticeClient.IsNoticeAlertAsync(gameBiz, uid, CultureInfo.CurrentUICulture.Name, cancellationToken);
     }
-
-
-    public async Task<GameContent?> GetThirdPartyGameContentAsync(GameId gameId, bool forceRefresh = false, CancellationToken cancellationToken = default)
-    {
-        var hoYoPlayService = AppConfig.GetService<HoYoPlayService>();
-        if (!forceRefresh)
-        {
-            var cached = hoYoPlayService.GetCachedGameContent(gameId);
-            if (cached is not null && (cached.Posts?.Count > 0 || cached.Banners?.Count > 0))
-            {
-                return cached;
-            }
-        }
-        return await hoYoPlayService.GetGameContentAsync(gameId, cancellationToken);
-    }
-
-
-    public void MarkThirdPartyNoticeRead(GameBiz gameBiz, GameContent? content)
-    {
-        PlatformGameNoticeHelper.MarkNoticeRead(gameBiz, content, _logger);
-    }
-
-
 
 
     private long GetLastUid(GameBiz gameBiz)

@@ -3,7 +3,6 @@ using Microsoft.Extensions.Logging;
 using Starward.Core;
 using Starward.Core.HoYoPlay;
 using Starward.Core.Passport;
-using Starward.Features.Platforms;
 using Starward.Features.RPC;
 using Starward.GameInstall;
 using System;
@@ -24,12 +23,12 @@ internal class GameInstallService
 
     private readonly HoYoPlayService _hoYoPlayService;
 
-    private readonly PlatformInstallTaskManager _platformInstallTaskManager;
+    private readonly IPlatformInstallTasks _platformInstallTaskManager;
 
     private readonly SemaphoreSlim _getProgressSemaphore = new(1, 1);
 
 
-    public GameInstallService(ILogger<GameInstallService> logger, HoYoPlayService hoYoPlayService, PlatformInstallTaskManager platformInstallTaskManager)
+    public GameInstallService(ILogger<GameInstallService> logger, HoYoPlayService hoYoPlayService, IPlatformInstallTasks platformInstallTaskManager)
     {
         _logger = logger;
         _hoYoPlayService = hoYoPlayService;
