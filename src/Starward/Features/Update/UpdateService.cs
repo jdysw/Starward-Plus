@@ -56,6 +56,8 @@ internal class UpdateService
 
     public static bool UpdateFinished { get; private set; }
 
+    public string? PendingApplyScriptPath { get; private set; }
+
     public UpdateState State { get; private set; }
 
     public long Progress_TotalBytes { get; private set; }
@@ -82,11 +84,7 @@ internal class UpdateService
         }
         _ = NuGetVersion.TryParse(AppConfig.AppVersion, out var currentVersion);
         _ = NuGetVersion.TryParse(AppConfig.IgnoreVersion, out var ignoreVersion);
-#if DEBUG
-        var release = await _releaseClient.GetLatestReleaseInfoDetailAsync(AppConfig.EnablePreviewRelease, AppConfig.AppVersion, RuntimeInformation.ProcessArchitecture, InstallType.Portable);
-#else
-        var release = await _releaseClient.GetLatestReleaseInfoDetailAsync(AppConfig.EnablePreviewRelease, AppConfig.AppVersion, RuntimeInformation.ProcessArchitecture, AppConfig.InstallType);
-#endif
+        var release = await GetLatestVersionAsync();
         _logger.LogInformation("Current version: {currentVersion}, latest version: {latestVersion}, ignore version: {ignoreVersion}.", AppConfig.AppVersion, release?.Version, ignoreVersion);
         _ = NuGetVersion.TryParse(release?.Version, out var newVersion);
         if (newVersion! > currentVersion!)
@@ -103,11 +101,118 @@ internal class UpdateService
 
     public async Task<ReleaseInfoDetail> GetLatestVersionAsync(CancellationToken cancellation = default)
     {
-#if DEBUG
-        return await _releaseClient.GetLatestReleaseInfoDetailAsync(AppConfig.EnablePreviewRelease, AppConfig.AppVersion, RuntimeInformation.ProcessArchitecture, InstallType.Portable);
-#else
-        return await _releaseClient.GetLatestReleaseInfoDetailAsync(AppConfig.EnablePreviewRelease, AppConfig.AppVersion, RuntimeInformation.ProcessArchitecture, AppConfig.InstallType);
-#endif
+        string owner = ReleaseClient.GithubOwner;
+        string repo = ReleaseClient.GithubRepo;
+        bool isPreview = AppConfig.EnablePreviewRelease;
+        string manifestFile = isPreview ? "latest-preview.json" : "latest.json";
+
+        string[] rawMetadataUrls =
+        [
+            $"https://raw.githubusercontent.com/{owner}/{repo}/main/update/{manifestFile}",
+            $"https://github.com/{owner}/{repo}/releases/latest/download/{manifestFile}",
+        ];
+
+        Exception? lastException = null;
+        foreach (string rawUrl in rawMetadataUrls)
+        {
+            var candidates = GitHubProxyHelper.BuildCandidateUrls(rawUrl, AppConfig.EnableGitHubProxy, AppConfig.GitHubProxyUrl);
+            foreach (string url in candidates)
+            {
+                try
+                {
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+                    cts.CancelAfter(TimeSpan.FromSeconds(15));
+                    var detail = await _releaseClient.GetReleaseInfoDetailFromUrlAsync(url, cts.Token);
+                    if (!string.IsNullOrWhiteSpace(detail.Version))
+                    {
+                        detail.Architecture = detail.Architecture == default ? RuntimeInformation.ProcessArchitecture : detail.Architecture;
+                        detail.InstallType = InstallType.Portable;
+                        return detail;
+                    }
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastException = ex;
+                    _logger.LogWarning(ex, "Fetch update metadata failed: {url}", url);
+                }
+            }
+        }
+
+        // Fallback to GitHub Releases API when update/latest.json is unavailable
+        try
+        {
+            var releases = await _releaseClient.GetGithubReleaseAsync(1, 10, cancellation);
+            var matched = releases.FirstOrDefault(r => !r.Draft && (isPreview || !r.Prerelease));
+            if (matched is not null)
+            {
+                var detail = ConvertGithubReleaseToDetail(matched);
+                if (detail is not null)
+                {
+                    return detail;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            lastException = ex;
+            _logger.LogWarning(ex, "Fallback to GitHub Releases API failed.");
+        }
+
+        throw lastException ?? new HttpRequestException("Failed to fetch latest release info from GitHub.");
+    }
+
+
+
+    private static ReleaseInfoDetail? ConvertGithubReleaseToDetail(Starward.Setup.Core.Github.GithubRelease release)
+    {
+        string version = (release.TagName ?? release.Name ?? "").Trim().TrimStart('v', 'V');
+        if (string.IsNullOrWhiteSpace(version))
+        {
+            return null;
+        }
+        string archToken = RuntimeInformation.ProcessArchitecture switch
+        {
+            Architecture.Arm64 => "win-arm64",
+            _ => "win-x64",
+        };
+        var asset = release.Assets?.FirstOrDefault(a =>
+            a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+            && a.Name.Contains(archToken, StringComparison.OrdinalIgnoreCase))
+            ?? release.Assets?.FirstOrDefault(a => a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
+
+        string? sha256 = null;
+        if (!string.IsNullOrWhiteSpace(release.Body))
+        {
+            var match = System.Text.RegularExpressions.Regex.Match(release.Body, @"\b([a-fA-F0-9]{64})\b");
+            if (match.Success)
+            {
+                sha256 = match.Groups[1].Value.ToLowerInvariant();
+            }
+        }
+
+        return new ReleaseInfoDetail
+        {
+            Version = version,
+            Tag = release.TagName,
+            Prerelease = release.Prerelease,
+            Architecture = RuntimeInformation.ProcessArchitecture,
+            InstallType = InstallType.Portable,
+            BuildTime = release.PublishedAt != default ? release.PublishedAt : release.CreatedAt,
+            DisableAutoUpdate = asset is null,
+            ReleaseUrl = release.HtmlUrl,
+            ReleaseNotes = release.Body,
+            PackageUrl = asset?.BrowserDownloadUrl ?? "",
+            PackageSize = asset?.Size ?? 0,
+            PackageHash = sha256 ?? "",
+        };
     }
 
 
@@ -126,6 +231,12 @@ internal class UpdateService
             _cancellationTokenSource?.Dispose();
             _cancellationTokenSource = new CancellationTokenSource();
             State = UpdateState.Pending;
+            if (AppConfig.IsScoopManaged)
+            {
+                ErrorMessage = "当前为 Scoop 托管安装，请运行 scoop update starward-plus 更新，避免影响 Scoop 持久化目录。";
+                State = UpdateState.NotSupport;
+                return;
+            }
             if (!AppConfig.IsPortable)
             {
                 // 无法自动更新
@@ -162,14 +273,24 @@ internal class UpdateService
     {
         try
         {
+            if (string.IsNullOrWhiteSpace(release.ManifestUrl) && !string.IsNullOrWhiteSpace(release.PackageUrl))
+            {
+                await UpdateFromZipPackageAsync(release, cancellationToken);
+                return;
+            }
             string manifestUrl = release.ManifestUrl;
             if (release.Diffs?.TryGetValue(AppConfig.AppVersion, out var diff) ?? false)
             {
                 manifestUrl = diff.ManifestUrl;
             }
             var manifest = await _releaseClient.GetReleaseManifestAsync(manifestUrl, cancellationToken);
-            string targetPath = Path.GetDirectoryName(AppConfig.StarwardPortableLauncherExecutePath)!;
+            string targetPath = Path.GetDirectoryName(AppConfig.StarwardPortableLauncherExecutePath) ?? AppContext.BaseDirectory;
             await PrepareForUpdateAsync(manifest, targetPath, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogInformation("Update Starward canceled");
+            State = UpdateState.Stop;
         }
         catch (Exception ex)
         {
@@ -177,6 +298,190 @@ internal class UpdateService
             State = UpdateState.Error;
             ErrorMessage = ex.Message;
         }
+    }
+
+
+
+    private async Task UpdateFromZipPackageAsync(ReleaseInfoDetail release, CancellationToken cancellationToken)
+    {
+        _updateCacheFolder = Path.Combine(AppConfig.CacheFolder, "update");
+        Directory.CreateDirectory(_updateCacheFolder);
+
+        string safeVersion = string.Concat(release.Version.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+        string zipPath = Path.Combine(_updateCacheFolder, $"StarwardPlus-{safeVersion}.zip");
+        string stageFolder = Path.Combine(_updateCacheFolder, $"stage-{safeVersion}");
+        string targetFolder = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        State = UpdateState.Downloading;
+        await DownloadZipWithProxyFallbackAsync(release.PackageUrl, zipPath, release.PackageSize, release.PackageHash, cancellationToken);
+
+        State = UpdateState.Pending;
+        if (Directory.Exists(stageFolder))
+        {
+            Directory.Delete(stageFolder, true);
+        }
+        Directory.CreateDirectory(stageFolder);
+        await Task.Run(() => ZipFile.ExtractToDirectory(zipPath, stageFolder, true), cancellationToken);
+
+        // Protect user config, data, cache, and Scoop metadata from ever being overwritten
+        string[] protectedEntries =
+        [
+            "config.ini",
+            "Data",
+            "Cache",
+            ".scoop",
+            "scoop-install.json",
+            "scoop-manifest.json",
+            "install.json",
+            "manifest.json",
+        ];
+        foreach (string entry in protectedEntries)
+        {
+            string entryPath = Path.Combine(stageFolder, entry);
+            if (File.Exists(entryPath))
+            {
+                File.Delete(entryPath);
+            }
+            else if (Directory.Exists(entryPath))
+            {
+                Directory.Delete(entryPath, true);
+            }
+        }
+
+        string exePath = Environment.ProcessPath ?? Path.Combine(targetFolder, "Starward.exe");
+        string scriptPath = Path.Combine(_updateCacheFolder, "apply-update.ps1");
+        string scriptContent = BuildApplyUpdateScript(Environment.ProcessId, stageFolder, targetFolder, zipPath, exePath);
+        await File.WriteAllTextAsync(scriptPath, scriptContent, new System.Text.UTF8Encoding(true), cancellationToken);
+
+        PendingApplyScriptPath = scriptPath;
+        State = UpdateState.Finish;
+        _logger.LogInformation("Portable zip update staged successfully at {stageFolder}", stageFolder);
+    }
+
+
+
+    private async Task DownloadZipWithProxyFallbackAsync(string rawUrl, string zipPath, long expectedSize, string? expectedSha256, CancellationToken cancellationToken)
+    {
+        if (File.Exists(zipPath) && !string.IsNullOrWhiteSpace(expectedSha256))
+        {
+            using var existingFs = File.OpenRead(zipPath);
+            var existingHash = await SHA256.HashDataAsync(existingFs, cancellationToken);
+            if (string.Equals(Convert.ToHexStringLower(existingHash), expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                Progress_TotalBytes = existingFs.Length;
+                _progress_DownloadBytes = existingFs.Length;
+                return;
+            }
+        }
+
+        var candidates = GitHubProxyHelper.BuildCandidateUrls(rawUrl, AppConfig.EnableGitHubProxy, AppConfig.GitHubProxyUrl);
+        Exception? lastException = null;
+
+        foreach (string url in candidates)
+        {
+            try
+            {
+                _logger.LogInformation("Downloading Starward+ update package from {url}", url);
+                _progress_DownloadBytes = 0;
+                Progress_TotalBytes = expectedSize;
+
+                using var request = new HttpRequestMessage(HttpMethod.Get, url) { VersionPolicy = HttpVersionPolicy.RequestVersionOrHigher };
+                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                response.EnsureSuccessStatusCode();
+
+                if (response.Content.Headers.ContentLength is long contentLength && contentLength > 0)
+                {
+                    Progress_TotalBytes = contentLength;
+                }
+
+                string tempPath = zipPath + ".downloading";
+                using (var hs = await response.Content.ReadAsStreamAsync(cancellationToken))
+                using (var fs = File.Open(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    var buffer = new byte[1 << 16];
+                    int read;
+                    while ((read = await hs.ReadAsync(buffer, cancellationToken)) > 0)
+                    {
+                        await fs.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                        Interlocked.Add(ref _progress_DownloadBytes, read);
+                    }
+                    await fs.FlushAsync(cancellationToken);
+                }
+
+                if (!string.IsNullOrWhiteSpace(expectedSha256))
+                {
+                    using var verifyFs = File.OpenRead(tempPath);
+                    var hash = await SHA256.HashDataAsync(verifyFs, cancellationToken);
+                    if (!string.Equals(Convert.ToHexStringLower(hash), expectedSha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        verifyFs.Dispose();
+                        File.Delete(tempPath);
+                        throw new Exception($"SHA256 checksum mismatch for downloaded package from {url}");
+                    }
+                }
+
+                File.Move(tempPath, zipPath, true);
+                return;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastException = ex;
+                _logger.LogWarning(ex, "Download Starward+ update package failed from {url}", url);
+            }
+        }
+
+        throw lastException ?? new HttpRequestException("Failed to download update package from all candidate URLs.");
+    }
+
+
+
+    private static string BuildApplyUpdateScript(int pid, string stageFolder, string targetFolder, string zipPath, string exePath)
+    {
+        static string Esc(string s) => s.Replace("'", "''");
+        return $$"""
+            $ErrorActionPreference = 'Stop'
+            $targetPid = {{pid}}
+            $stageDir = '{{Esc(stageFolder)}}'
+            $targetDir = '{{Esc(targetFolder)}}'
+            $zipFile = '{{Esc(zipPath)}}'
+            $exePath = '{{Esc(exePath)}}'
+
+            for ($i = 0; $i -lt 60; $i++) {
+                if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
+                Start-Sleep -Milliseconds 500
+            }
+
+            Start-Sleep -Milliseconds 500
+
+            $robocopyArgs = @(
+                $stageDir,
+                $targetDir,
+                '/E',
+                '/R:5',
+                '/W:1',
+                '/NFL',
+                '/NDL',
+                '/NJH',
+                '/NJS',
+                '/XD', 'Data', 'Cache',
+                '/XF', 'config.ini', '.scoop', 'scoop-install.json', 'scoop-manifest.json', 'install.json', 'manifest.json'
+            )
+            & robocopy @robocopyArgs | Out-Null
+            if ($LASTEXITCODE -ge 8) {
+                throw "robocopy failed with exit code $LASTEXITCODE"
+            }
+
+            Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
+
+            if (Test-Path -LiteralPath $exePath) {
+                Start-Process -FilePath $exePath -WorkingDirectory $targetDir
+            }
+            """;
     }
 
 
@@ -194,6 +499,7 @@ internal class UpdateService
         Progress_TotalBytes = 0;
         _progress_DownloadBytes = 0;
         ErrorMessage = null;
+        PendingApplyScriptPath = null;
     }
 
 

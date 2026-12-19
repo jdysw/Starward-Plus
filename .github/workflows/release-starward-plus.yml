@@ -1,4 +1,4 @@
-name: Release Starward+ (Release & Scoop)
+name: Release Starward+ (Release, Update Metadata & Scoop)
 
 on:
   push:
@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '版本号（例如 0.19.6.3，不含 v 前缀）'
+        description: '版本号（例如 0.19.6.5 或 0.19.6.5-preview.1，不含 v 前缀）'
         required: true
         type: string
+      prerelease:
+        description: '是否标记为预览版（Pre-release，不影响 Scoop 正式版清单）'
+        required: false
+        default: false
+        type: boolean
       notes:
         description: '更新说明（可选；留空则自动根据上一个版本以来的提交记录生成）'
         required: false
@@ -34,14 +39,17 @@ jobs:
         run: |
           if ("${{ github.event_name }}" -eq "workflow_dispatch") {
             $v = "${{ inputs.version }}".Trim().TrimStart('v')
+            $isPre = ("${{ inputs.prerelease }}" -eq "true") -or ($v -match '-')
           } else {
             $v = "${{ github.ref_name }}".Trim().TrimStart('v')
+            $isPre = ($v -match '-')
           }
           if ([string]::IsNullOrWhiteSpace($v)) {
             throw "Version cannot be empty."
           }
           echo "version=$v" >> $env:GITHUB_OUTPUT
           echo "tag=v$v" >> $env:GITHUB_OUTPUT
+          echo "prerelease=$($isPre.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           echo "asset=StarwardPlus-$v-win-x64.zip" >> $env:GITHUB_OUTPUT
           echo "download_url=https://github.com/${{ github.repository }}/releases/download/v$v/StarwardPlus-$v-win-x64.zip" >> $env:GITHUB_OUTPUT
 
@@ -59,7 +67,7 @@ jobs:
             -Runtime win-x64 `
             -DownloadUrl "${{ steps.ver.outputs.download_url }}"
 
-      - name: Create or Update GitHub Release
+      - name: Create or Update GitHub Release & Update Metadata
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -67,8 +75,12 @@ jobs:
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
           $ver = "${{ steps.ver.outputs.version }}"
+          $isPre = ("${{ steps.ver.outputs.prerelease }}" -eq "true")
           $zip = "publish/scoop/${{ steps.ver.outputs.asset }}"
+          $zipSize = (Get-Item -Path $zip).Length
           $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $releaseUrl = "https://github.com/${{ github.repository }}/releases/tag/$tag"
+          $downloadUrl = "${{ steps.ver.outputs.download_url }}"
 
           $customNotes = if ($env:CUSTOM_NOTES) { $env:CUSTOM_NOTES.Trim() } else { "" }
           if (-not [string]::IsNullOrWhiteSpace($customNotes)) {
@@ -77,7 +89,7 @@ jobs:
             $prevTag = (git tag --list 'v*' --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1)
             $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD~20..HEAD" }
             $commits = git log $range --no-merges --pretty=format:"- %s (%h)" |
-              Where-Object { $_ -and $_ -notmatch '\[skip ci\]' -and $_ -notmatch '^- chore\(scoop\):' }
+              Where-Object { $_ -and $_ -notmatch '\[skip ci\]' -and $_ -notmatch '^- chore\(scoop\):' -and $_ -notmatch '^- chore\(release\):' }
             if ($commits) {
               $changelog = ($commits -join "`n")
             } else {
@@ -92,6 +104,7 @@ jobs:
           $changelog
 
           ### 安装 / 更新方式
+          - **应用内自动更新（便携版）**：打开「设置 -> 关于 -> 检查更新」（默认启用 GitHub 代理加速）
           - **Scoop 更新**：
             ``````powershell
             scoop update starward-plus
@@ -100,44 +113,90 @@ jobs:
             ``````powershell
             scoop install https://raw.githubusercontent.com/${{ github.repository }}/refs/heads/main/scoop/starward-plus.json
             ``````
-          - **便携版**：下载 ``${{ steps.ver.outputs.asset }}`` 解压后运行 ``Starward.exe``
+          - **便携版手动安装**：下载 ``${{ steps.ver.outputs.asset }}`` 解压后运行 ``Starward.exe``
 
           ### SHA256
           ``$hash``
           "@
+
+          New-Item -ItemType Directory -Path "update" -Force | Out-Null
+          $metadataObj = [ordered]@{
+            version             = $ver
+            tag                 = $tag
+            architecture        = "X64"
+            install_type        = "Portable"
+            build_time          = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            prerelease          = $isPre
+            disable_auto_update = $false
+            release_url         = $releaseUrl
+            package_url         = $downloadUrl
+            package_size        = [long]$zipSize
+            package_hash        = $hash
+            release_notes       = $notes
+          }
+          $metadataJson = $metadataObj | ConvertTo-Json -Depth 5
+          $previewMetaPath = "update/latest-preview.json"
+          $stableMetaPath = "update/latest.json"
+          Set-Content -Path $previewMetaPath -Value $metadataJson -Encoding UTF8 -NoNewline
+          $uploadFiles = @($zip, $previewMetaPath)
+          if (-not $isPre) {
+            Set-Content -Path $stableMetaPath -Value $metadataJson -Encoding UTF8 -NoNewline
+            $uploadFiles += $stableMetaPath
+          }
 
           $exists = $false
           gh release view $tag --repo "${{ github.repository }}" 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) { $exists = $true }
 
           if ($exists) {
-            gh release upload $tag $zip --repo "${{ github.repository }}" --clobber
-            gh release edit $tag --repo "${{ github.repository }}" --title "Starward+ $tag" --notes $notes
+            gh release upload $tag @uploadFiles --repo "${{ github.repository }}" --clobber
+            if ($isPre) {
+              gh release edit $tag --repo "${{ github.repository }}" --title "Starward+ $tag" --notes $notes --prerelease
+            } else {
+              gh release edit $tag --repo "${{ github.repository }}" --title "Starward+ $tag" --notes $notes --prerelease=false
+            }
           } else {
-            gh release create $tag $zip --repo "${{ github.repository }}" --title "Starward+ $tag" --notes $notes
+            if ($isPre) {
+              gh release create $tag @uploadFiles --repo "${{ github.repository }}" --title "Starward+ $tag" --notes $notes --prerelease
+            } else {
+              gh release create $tag @uploadFiles --repo "${{ github.repository }}" --title "Starward+ $tag" --notes $notes
+            }
           }
 
-      - name: Update Scoop Manifest on main
+      - name: Update Metadata & Scoop Manifest on main
         shell: pwsh
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           $ver = "${{ steps.ver.outputs.version }}"
+          $isPre = ("${{ steps.ver.outputs.prerelease }}" -eq "true")
           $manifestContent = Get-Content -Path "scoop/starward-plus.json" -Raw
+          $previewMetaContent = Get-Content -Path "update/latest-preview.json" -Raw
+          $stableMetaContent = if (-not $isPre -and (Test-Path "update/latest.json")) { Get-Content -Path "update/latest.json" -Raw } else { $null }
 
           git fetch origin main
           git checkout main
           git reset --hard origin/main
 
-          Set-Content -Path "scoop/starward-plus.json" -Value $manifestContent -Encoding UTF8 -NoNewline
-          $scriptText = Get-Content -Path "scoop/publish-scoop.ps1" -Raw
-          $scriptText = $scriptText -replace '\[string\]\$Version\s*=\s*"[^"]+"', "[string]`$Version = `"$ver`""
-          Set-Content -Path "scoop/publish-scoop.ps1" -Value $scriptText -Encoding UTF8 -NoNewline
+          New-Item -ItemType Directory -Path "update" -Force | Out-Null
+          Set-Content -Path "update/latest-preview.json" -Value $previewMetaContent -Encoding UTF8 -NoNewline
+          git add update/latest-preview.json
 
-          git add scoop/starward-plus.json scoop/publish-scoop.ps1
+          if (-not $isPre) {
+            if ($stableMetaContent) {
+              Set-Content -Path "update/latest.json" -Value $stableMetaContent -Encoding UTF8 -NoNewline
+              git add update/latest.json
+            }
+            Set-Content -Path "scoop/starward-plus.json" -Value $manifestContent -Encoding UTF8 -NoNewline
+            $scriptText = Get-Content -Path "scoop/publish-scoop.ps1" -Raw
+            $scriptText = $scriptText -replace '\[string\]\$Version\s*=\s*"[^"]+"', "[string]`$Version = `"$ver`""
+            Set-Content -Path "scoop/publish-scoop.ps1" -Value $scriptText -Encoding UTF8 -NoNewline
+            git add scoop/starward-plus.json scoop/publish-scoop.ps1
+          }
+
           git diff --cached --quiet
           if ($LASTEXITCODE -ne 0) {
-            git commit -m "chore(scoop): update manifest for v$ver [skip ci]"
+            git commit -m "chore(release): update metadata and scoop manifest for v$ver [skip ci]"
             git push origin main
           }

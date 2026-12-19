@@ -93,13 +93,25 @@ public class ReleaseClient
 
 
 
+    public static string GithubOwner { get; set; } = "jdysw";
+
+    public static string GithubRepo { get; set; } = "Starward-Plus";
+
+
+    public async Task<ReleaseInfoDetail> GetReleaseInfoDetailFromUrlAsync(string url, CancellationToken cancellationToken = default)
+    {
+        var detail = await _httpClient.GetFromJsonAsync(url, ReleaseJsonContext.Default.ReleaseInfoDetail, cancellationToken).ConfigureAwait(false);
+        return detail ?? throw new NullReferenceException($"Cannot get json content from '{url}'.");
+    }
+
+
     #region Github
 
 
 
     public async Task<GithubRelease?> GetGithubLatestReleaseAsync(CancellationToken cancellationToken = default)
     {
-        const string url = "https://api.github.com/repos/Scighost/Starward/releases?page=1&per_page=1";
+        string url = $"https://api.github.com/repos/{GithubOwner}/{GithubRepo}/releases?page=1&per_page=1";
         var list = await _httpClient.GetFromJsonAsync(url, ReleaseJsonContext.Default.ListGithubRelease, cancellationToken).ConfigureAwait(false);
         return list?.FirstOrDefault();
     }
@@ -108,7 +120,7 @@ public class ReleaseClient
 
     public async Task<List<GithubRelease>> GetGithubReleaseAsync(int page, int perPage, CancellationToken cancellationToken = default)
     {
-        string url = $"https://api.github.com/repos/Scighost/Starward/releases?page={page}&per_page={perPage}";
+        string url = $"https://api.github.com/repos/{GithubOwner}/{GithubRepo}/releases?page={page}&per_page={perPage}";
         var list = await _httpClient.GetFromJsonAsync(url, ReleaseJsonContext.Default.ListGithubRelease, cancellationToken).ConfigureAwait(false);
         return list ?? new List<GithubRelease>();
     }
@@ -117,7 +129,7 @@ public class ReleaseClient
 
     public async Task<GithubRelease?> GetGithubReleaseAsync(string tag, CancellationToken cancellationToken = default)
     {
-        string url = $"https://api.github.com/repos/Scighost/Starward/releases/tags/{tag}";
+        string url = $"https://api.github.com/repos/{GithubOwner}/{GithubRepo}/releases/tags/{tag}";
         return await _httpClient.GetFromJsonAsync(url, ReleaseJsonContext.Default.GithubRelease, cancellationToken).ConfigureAwait(false);
     }
 
@@ -129,7 +141,7 @@ public class ReleaseClient
         {
             Text = markdown,
             Mode = "gfm",
-            Context = "Scighost/Starward",
+            Context = $"{GithubOwner}/{GithubRepo}",
         };
         var content = new StringContent(JsonSerializer.Serialize(request, ReleaseJsonContext.Default.GithubMarkdownRequest), Encoding.UTF8, "application/json");
         var response = await _httpClient.PostAsync(url, content, cancellationToken).ConfigureAwait(false);

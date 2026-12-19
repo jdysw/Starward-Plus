@@ -58,10 +58,16 @@ public static partial class AppConfig
             string portableVersion = Path.Join(parentFolder, "version.ini");
 
             // Scoop / single-folder portable detection:
-            // Scoop installs apps flat into <scoop>\apps\<app>\current\ alongside manifest.json (or our .scoop / .portable / config.ini marker).
+            // Scoop installs apps flat into <scoop>\apps\<app>\current\ alongside scoop-install.json / scoop-manifest.json (or install.json / manifest.json).
             string baseDir = AppContext.BaseDirectory;
-            IsScoopManaged = File.Exists(Path.Join(baseDir, ".scoop")) || File.Exists(Path.Join(baseDir, "manifest.json"));
+            bool hasScoopMetadata = File.Exists(Path.Join(baseDir, "scoop-install.json"))
+                || File.Exists(Path.Join(baseDir, "scoop-manifest.json"))
+                || File.Exists(Path.Join(baseDir, "install.json"))
+                || File.Exists(Path.Join(baseDir, "manifest.json"));
+            bool isUnderScoopApps = baseDir.Contains(@"\scoop\apps\", StringComparison.OrdinalIgnoreCase);
+            IsScoopManaged = hasScoopMetadata || (isUnderScoopApps && File.Exists(Path.Join(baseDir, ".scoop")));
             bool isFlatPortable = IsScoopManaged
+                || File.Exists(Path.Join(baseDir, ".scoop"))
                 || File.Exists(Path.Join(baseDir, ".portable"))
                 || File.Exists(Path.Join(baseDir, "config.ini"));
 

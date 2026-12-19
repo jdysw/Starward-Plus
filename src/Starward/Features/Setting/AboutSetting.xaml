@@ -24,8 +24,8 @@
             <TextBlock Margin="0,12,0,0"
                        FontSize="24"
                        FontWeight="Bold"
-                       Text="Starward" />
-            <TextBlock Margin="0,4,0,0" Text="Developed by Scighost, all rights reserved." />
+                       Text="Starward+" />
+            <TextBlock Margin="0,4,0,0" Text="Based on Scighost/Starward · Multi-platform Edition" />
 
 
             <!--  当前版本  -->
@@ -37,6 +37,11 @@
                            Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
                            Text="{x:Bind s:AppConfig.AppVersion, Mode=OneTime}" />
             </StackPanel>
+            <TextBlock Margin="0,4,0,0"
+                       FontSize="12"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                       Text="Scoop 托管模式：已自动跳过内置覆盖更新，请使用 scoop update starward-plus 更新。"
+                       Visibility="{x:Bind IsScoopManaged, Mode=OneTime}" />
 
 
             <!--  预览版更新  -->
@@ -44,6 +49,19 @@
                           IsOn="{x:Bind EnablePreviewRelease, Mode=TwoWay}"
                           OffContent="{x:Bind lang:Lang.SettingPage_JoinPreviewReleaseChannel, Mode=OneTime}"
                           OnContent="{x:Bind lang:Lang.SettingPage_JoinPreviewReleaseChannel, Mode=OneTime}" />
+
+            <!--  GitHub 代理加速更新（默认开启）  -->
+            <ToggleSwitch Margin="0,4,0,0"
+                          IsOn="{x:Bind EnableGitHubProxy, Mode=TwoWay}"
+                          OffContent="启用 GitHub 代理加速更新"
+                          OnContent="启用 GitHub 代理加速更新" />
+            <TextBox Width="360"
+                     Margin="0,4,0,8"
+                     HorizontalAlignment="Left"
+                     IsEnabled="{x:Bind EnableGitHubProxy}"
+                     PlaceholderText="自定义代理前缀（留空默认使用内置加速节点）"
+                     Text="{x:Bind GitHubProxyUrl, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+
             <Grid Margin="0,4,0,0" ColumnSpacing="16">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
@@ -90,7 +108,7 @@
                        FontSize="20"
                        Text="{x:Bind lang:Lang.AboutSettingPage_Links, Mode=OneTime}" />
             <TextBlock Margin="0,8,0,0" HorizontalAlignment="Left">
-                <Hyperlink NavigateUri="https://starward.scighost.com" UnderlineStyle="None">
+                <Hyperlink NavigateUri="https://github.com/jdysw/Starward-Plus" UnderlineStyle="None">
                     <Run FontWeight="Bold"
                          Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
                          Text="{x:Bind lang:Lang.SettingPage_ProjectHomepage, Mode=OneTime}" />

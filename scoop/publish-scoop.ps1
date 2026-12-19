@@ -31,8 +31,10 @@ if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed with exit code $LASTEXITCODE"
 }
 
-# Create Scoop marker & default portable config.ini
-New-Item -ItemType File -Path (Join-Path $publishStage ".scoop") -Force | Out-Null
+# Create portable marker & default portable config.ini
+# Scoop automatically generates scoop-install.json / scoop-manifest.json in the app directory,
+# so omitting .scoop here lets standalone portable ZIP installs use built-in updates while Scoop installs remain Scoop-managed.
+New-Item -ItemType File -Path (Join-Path $publishStage ".portable") -Force | Out-Null
 @"
 UserDataFolder=Data
 CacheFolder=Cache

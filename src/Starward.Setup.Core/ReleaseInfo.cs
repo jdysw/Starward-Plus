@@ -63,6 +63,18 @@ public class ReleaseInfoDetail
     [JsonPropertyName("manifest_url")]
     public string ManifestUrl { get; set; }
 
+    [JsonPropertyName("tag")]
+    public string? Tag { get; set; }
+
+    [JsonPropertyName("prerelease")]
+    public bool Prerelease { get; set; }
+
+    [JsonPropertyName("release_url")]
+    public string? ReleaseUrl { get; set; }
+
+    [JsonPropertyName("release_notes")]
+    public string? ReleaseNotes { get; set; }
+
     [JsonPropertyName("setup")]
     public ReleaseSetup? Setup { get; set; }
 
