@@ -3,12 +3,12 @@
   "tag": "v1.19.6.5",
   "architecture": "X64",
   "install_type": "Portable",
-  "build_time": "2026-12-20T01:20:26Z",
+  "build_time": "2026-12-20T02:11:16Z",
   "prerelease": false,
   "disable_auto_update": false,
   "release_url": "https://github.com/jdysw/Starward-Plus/releases/tag/v1.19.6.5",
   "package_url": "https://github.com/jdysw/Starward-Plus/releases/download/v1.19.6.5/StarwardPlus-1.19.6.5-win-x64.zip",
-  "package_size": 123573145,
-  "package_hash": "3bc7815502e9da49d961394b2265c58ced8fca869512cc5777af5b5cd469a3db",
-  "release_notes": "### 更新内容\n\n- **游戏热更新**：修复《白银之城》等游戏热更新后未能重启的问题。启动器会接管游戏自行重启后的新进程。检测到近期热更新且游戏正常退出后，若游戏未自行重启，最多尝试重启两次。\n- **多游戏支持**：扩展第三方游戏的抽卡记录、实时便笺、战绩和公告功能，改善第三方桌面环境下的启动与托盘兼容性。\n- **《绝区零》调频记录**：支持同步官方全量调频统计，并可与本地记录合并展示。合并仅影响显示，不改写本地记录。\n- **云端备份**：支持 WebDAV、S3 兼容存储和同步目录，可设置自动备份、恢复历史数据库或单独上传截图。上传默认关闭。\n- **启动器更新**：便携版支持从 GitHub 获取更新，默认启用代理加速。Scoop 安装版继续通过 Scoop 更新。\r\n\r\n### 安装 / 更新方式\r\n- **应用内自动更新（便携版）**：打开「设置 -> 关于 -> 检查更新」（默认启用 GitHub 代理加速）\r\n- **Scoop 更新**：\r\n  ```powershell\r\n  scoop update starward-plus\r\n  ```\r\n- **Scoop 首次安装**：\r\n  ```powershell\r\n  scoop install https://raw.githubusercontent.com/jdysw/Starward-Plus/refs/heads/main/scoop/starward-plus.json\r\n  ```\r\n- **便携版手动安装**：下载 `StarwardPlus-1.19.6.5-win-x64.zip` 解压后运行 `Starward.exe`\r\n\r\n### SHA256\r\n`3bc7815502e9da49d961394b2265c58ced8fca869512cc5777af5b5cd469a3db`"
+  "package_size": 123718122,
+  "package_hash": "bf65459e8ea0ba1fd69751f7d19aa1f5dcd4238fb678625dacc49b8fdcffefd4",
+  "release_notes": "### 更新内容\r\n- fix(release): 移除更新说明中重复的版本标题 (0ee261ad)\n- fix(zzz): handle missing Shiyu Defense challenge times (0008d564)\n- fix(launcher): address Codex PR review feedback for hot-update restart (450c31e9)\n- fix(launcher): support in-game hot-update auto-relaunch and process re-attach (ee55627e)\n- feat(update): add GitHub Actions self-update with default GitHub proxy, Scoop compat, and README update (0e3c6288)\n- feat(gacha/zzz): add display-only merged view for local and official stats (7b46faa8)\n- feat(gacha/zzz): support syncing official all-time signal search stats (2ea7e913)\n- feat(backup): 支持多目标数据库备份、恢复与可选截图上传 (66923ead)\n- feat(plus): 集成多平台安装更新、资源包设置与启动改进，限制预下载清理范围 (b5ef9f51)\n- ci(plus): 增加分支构建、42 项离线回归检查及上游更新监测 (8065c9f8)\n- refactor(plus): 拆分平台启动、安装、公告、战绩与便笺逻辑 (5d83f638)\n- feat: 扩展其他游戏的抽卡记录、实时便笺、战绩和公告，改善托盘兼容性 (18a923a6)\r\n\r\n### 安装 / 更新方式\r\n- **应用内自动更新（便携版）**：打开「设置 -> 关于 -> 检查更新」（默认启用 GitHub 代理加速）\r\n- **Scoop 更新**：\r\n  ```powershell\r\n  scoop update starward-plus\r\n  ```\r\n- **Scoop 首次安装**：\r\n  ```powershell\r\n  scoop install https://raw.githubusercontent.com/jdysw/Starward-Plus/refs/heads/main/scoop/starward-plus.json\r\n  ```\r\n- **便携版手动安装**：下载 `StarwardPlus-1.19.6.5-win-x64.zip` 解压后运行 `Starward.exe`\r\n\r\n### SHA256\r\n`bf65459e8ea0ba1fd69751f7d19aa1f5dcd4238fb678625dacc49b8fdcffefd4`"
 }
