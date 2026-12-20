@@ -299,19 +299,25 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
         string timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
         string nonce = Guid.NewGuid().ToString();
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
-        {
-            Content = new StringContent(Convert.ToBase64String(body), Encoding.UTF8, "application/json"),
-        };
-        request.Headers.Add("Lys-Client-Pub", Convert.ToBase64String(clientKey.ExportSubjectPublicKeyInfo()));
-        request.Headers.Add("Lys-Sign", Sign(body, timestamp, nonce));
-        request.Headers.Add("Lys-Timestamp", timestamp);
-        request.Headers.Add("Lys-Nonce", nonce);
-        request.Headers.Add("Lys-Service", Service);
-        request.Headers.Add("lys-request-base64encoded", "true");
-        request.Headers.Add("X-Launch-Version", LauncherVersion);
+        string encodedBody = Convert.ToBase64String(body);
+        string clientPub = Convert.ToBase64String(clientKey.ExportSubjectPublicKeyInfo());
+        string reqSign = Sign(body, timestamp, nonce);
 
-        using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        using var response = await PlatformHttpHelper.SendWithRetryAsync(_httpClient, () =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+            {
+                Content = new StringContent(encodedBody, Encoding.UTF8, "application/json"),
+            };
+            request.Headers.Add("Lys-Client-Pub", clientPub);
+            request.Headers.Add("Lys-Sign", reqSign);
+            request.Headers.Add("Lys-Timestamp", timestamp);
+            request.Headers.Add("Lys-Nonce", nonce);
+            request.Headers.Add("Lys-Service", Service);
+            request.Headers.Add("lys-request-base64encoded", "true");
+            request.Headers.Add("X-Launch-Version", LauncherVersion);
+            return request;
+        }, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         var envelope = await response.Content.ReadFromJsonAsync<LauncherEnvelope>(cancellationToken: cancellationToken).ConfigureAwait(false);
         if (envelope is not { Code: 0, Data: not null })
@@ -426,7 +432,7 @@ public sealed class SilverPalacePlatformProvider : IPlatformInstallableProvider
         {
             try
             {
-                byte[] bytes = await _httpClient.GetByteArrayAsync(GetCdnUri(node, release.FileListManifest.ManifestFileUrl), cancellationToken).ConfigureAwait(false);
+                byte[] bytes = await PlatformHttpHelper.GetByteArrayWithRetryAsync(_httpClient, GetCdnUri(node, release.FileListManifest.ManifestFileUrl).ToString(), cancellationToken).ConfigureAwait(false);
                 if (!string.Equals(Convert.ToHexString(MD5.HashData(bytes)), release.FileListManifest.ManifestFileMd5, StringComparison.OrdinalIgnoreCase))
                 {
                     throw new InvalidDataException("白银之城资源清单 MD5 校验失败。");

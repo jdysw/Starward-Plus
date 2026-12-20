@@ -210,9 +210,7 @@ public sealed class ManjuuPlatformProvider : IPlatformInstallableProvider
             try
             {
                 string indexUrl = $"{cdn}/{downloadUrl.TrimStart('/')}";
-                using var resp = await _httpClient.GetAsync(indexUrl, cancellationToken).ConfigureAwait(false);
-                if (!resp.IsSuccessStatusCode) continue;
-                encryptedIndex = await resp.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+                encryptedIndex = await PlatformHttpHelper.GetByteArrayWithRetryAsync(_httpClient, indexUrl, cancellationToken).ConfigureAwait(false);
                 break;
             }
             catch { }

@@ -283,12 +283,44 @@ public sealed class HypergryphPlatformProvider : IPlatformInstallableProvider
         return (null, null);
     }
 
+    public static (string ChannelName, bool IsBilibili) DetectLocalChannel(string? installPath)
+    {
+        if (string.IsNullOrWhiteSpace(installPath) || !Directory.Exists(installPath))
+        {
+            return ("未知", false);
+        }
+        try
+        {
+            string configIni = Path.Combine(installPath, "config.ini");
+            if (File.Exists(configIni))
+            {
+                string? iniText = TryReadHypergryphConfigIni(configIni);
+                if (!string.IsNullOrWhiteSpace(iniText))
+                {
+                    foreach (string line in iniText.Split('\n'))
+                    {
+                        string trimmed = line.Trim();
+                        if (trimmed.StartsWith("channel=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string ch = trimmed["channel=".Length..].Trim();
+                            if (ch == "2") return ("Bilibili 渠道服", true);
+                            if (ch == "6") return ("Gryphline 国际服", false);
+                            if (ch == "1") return ("鹰角官服", false);
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+        return ("鹰角官服", false);
+    }
+
     public async Task<PlatformInstallPlan?> BuildInstallPlanAsync(GameId gameId, string? localVersion = null, CancellationToken cancellationToken = default)
     {
         var profile = Profiles.FirstOrDefault(p => p.GameId == gameId);
         if (profile is null) return null;
 
-        using var doc = await QueryLatestGameAsync(profile, null, cancellationToken).ConfigureAwait(false);
+        using var doc = await QueryLatestGameAsync(profile, localVersion, cancellationToken).ConfigureAwait(false);
         if (doc is null || !TryGetLatestGameRsp(doc.RootElement, out var gameRsp))
         {
             throw new InvalidDataException($"无法获取鹰角官方 {profile.DisplayName} 安装包信息。");
@@ -296,27 +328,61 @@ public sealed class HypergryphPlatformProvider : IPlatformInstallableProvider
 
         string version = gameRsp.TryGetProperty("version", out var vEl) ? (vEl.GetString() ?? "1.0.0") : "1.0.0";
         var items = new List<PlatformDownloadItem>();
+        List<string>? deleteFiles = null;
 
-        if (gameRsp.TryGetProperty("pkg", out var pkg)
-            && pkg.TryGetProperty("packs", out var packs)
-            && packs.ValueKind == JsonValueKind.Array)
+        void CollectArchivePacks(JsonElement arr, string prefix)
         {
             int idx = 0;
-            foreach (var pack in packs.EnumerateArray())
+            foreach (var pack in arr.EnumerateArray())
             {
                 string? url = pack.TryGetProperty("url", out var uEl) ? uEl.GetString() : null;
                 if (string.IsNullOrWhiteSpace(url)) continue;
                 long size = 0;
-                if (pack.TryGetProperty("package_size", out var sEl))
+                if (pack.TryGetProperty("package_size", out var sEl) || pack.TryGetProperty("size", out sEl))
                 {
                     if (sEl.ValueKind == JsonValueKind.Number) sEl.TryGetInt64(out size);
                     else if (sEl.ValueKind == JsonValueKind.String) long.TryParse(sEl.GetString(), out size);
                 }
                 string? md5 = pack.TryGetProperty("md5", out var mEl) ? mEl.GetString() : null;
                 string fileName = Path.GetFileName(new Uri(url).AbsolutePath);
-                if (string.IsNullOrWhiteSpace(fileName)) fileName = $"pack_{idx++}.zip";
+                if (string.IsNullOrWhiteSpace(fileName)) fileName = $"{prefix}_{idx++}.zip";
                 items.Add(new PlatformDownloadItem(fileName, url, [], size, md5, IsArchive: true));
             }
+        }
+
+        // Prefer incremental patch when localVersion is known and official API returned a matching patch
+        bool usingIncrementalPatch = false;
+        if (!string.IsNullOrWhiteSpace(localVersion)
+            && gameRsp.TryGetProperty("patch", out var patchEl)
+            && patchEl.ValueKind == JsonValueKind.Object)
+        {
+            if (patchEl.TryGetProperty("patches", out var patches) && patches.ValueKind == JsonValueKind.Array)
+            {
+                CollectArchivePacks(patches, "patch");
+            }
+            else if (patchEl.TryGetProperty("packs", out var patchPacks) && patchPacks.ValueKind == JsonValueKind.Array)
+            {
+                CollectArchivePacks(patchPacks, "patch");
+            }
+            if (items.Count > 0)
+            {
+                usingIncrementalPatch = true;
+                if (patchEl.TryGetProperty("delete_files", out var delArr) && delArr.ValueKind == JsonValueKind.Array)
+                {
+                    deleteFiles = delArr.EnumerateArray()
+                        .Where(x => x.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(x.GetString()))
+                        .Select(x => x.GetString()!.TrimStart('/'))
+                        .ToList();
+                }
+            }
+        }
+
+        if (!usingIncrementalPatch
+            && gameRsp.TryGetProperty("pkg", out var pkg)
+            && pkg.TryGetProperty("packs", out var packs)
+            && packs.ValueKind == JsonValueKind.Array)
+        {
+            CollectArchivePacks(packs, "pack");
         }
 
         if (items.Count == 0)
@@ -324,7 +390,8 @@ public sealed class HypergryphPlatformProvider : IPlatformInstallableProvider
             throw new InvalidDataException($"鹰角官方接口未返回 {profile.DisplayName} 的可下载安装包列表。");
         }
 
-        return new PlatformInstallPlan(gameId, profile.DisplayName, version, PlatformInstallMode.ArchiveParts, items);
+        string label = usingIncrementalPatch ? $"{profile.DisplayName}（增量补丁）" : profile.DisplayName;
+        return new PlatformInstallPlan(gameId, label, version, PlatformInstallMode.ArchiveParts, items, DeleteFiles: deleteFiles);
     }
 
     public async Task<PlatformInstallPlan?> BuildPredownloadPlanAsync(GameId gameId, string? localVersion = null, CancellationToken cancellationToken = default)
@@ -413,7 +480,7 @@ public sealed class HypergryphPlatformProvider : IPlatformInstallableProvider
                 }
             }
         };
-        using var resp = await _httpClient.PostAsJsonAsync(profile.BatchProxyUrl, payload, cancellationToken).ConfigureAwait(false);
+        using var resp = await PlatformHttpHelper.PostAsJsonWithRetryAsync(_httpClient, profile.BatchProxyUrl, payload, cancellationToken).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode) return null;
         return await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false), cancellationToken: cancellationToken).ConfigureAwait(false);
     }

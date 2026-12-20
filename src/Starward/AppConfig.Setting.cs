@@ -418,6 +418,53 @@ public static partial class AppConfig
     }
 
 
+    public static string? GetKuroQualityLevel(GameId gameId)
+    {
+        return GetValue<string>(default, "KuroQualityLevel", gameId.ToString());
+    }
+
+    public static void SetKuroQualityLevel(GameId gameId, string? value)
+    {
+        SetValue(value, "KuroQualityLevel", gameId.ToString());
+    }
+
+    public static bool GetKuroUseDx11(GameId gameId)
+    {
+        return GetValue<bool>(false, "KuroUseDx11", gameId.ToString());
+    }
+
+    public static void SetKuroUseDx11(GameId gameId, bool value)
+    {
+        SetValue(value, "KuroUseDx11", gameId.ToString());
+    }
+
+    public static string? GetEndfieldLaunchLang(GameId gameId)
+    {
+        return GetValue<string>(default, "EndfieldLaunchLang", gameId.ToString());
+    }
+
+    public static void SetEndfieldLaunchLang(GameId gameId, string? value)
+    {
+        SetValue(value, "EndfieldLaunchLang", gameId.ToString());
+    }
+
+    public static string? GetEndfieldGraphicsApi(GameId gameId)
+    {
+        return GetValue<string>(default, "EndfieldGraphicsApi", gameId.ToString());
+    }
+
+    public static void SetEndfieldGraphicsApi(GameId gameId, string? value)
+    {
+        SetValue(value, "EndfieldGraphicsApi", gameId.ToString());
+    }
+
+    public static int PlatformDownloadConcurrency
+    {
+        get => Math.Clamp(GetValue(4), 1, 16);
+        set => SetValue(Math.Clamp(value, 1, 16));
+    }
+
+
     public static string? SilverPalaceDeviceUdid
     {
         get => GetValue<string>();

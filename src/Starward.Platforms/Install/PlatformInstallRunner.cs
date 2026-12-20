@@ -13,20 +13,44 @@ namespace Starward.Platforms.Install;
 /// Supports HTTP Range resume (.part files), multi-CDN failover, concurrent file workers,
 /// skip-if-verified incremental update/repair, and version marker persistence.
 /// </summary>
-public sealed class PlatformInstallRunner
+public sealed partial class PlatformInstallRunner : IDisposable
 {
     public const string VersionMarkerFile = "starward-platform-version.json";
     public const string PredownloadMarkerFile = "starward-platform-predownload.json";
     public const string ManifestCacheFile = "starward-platform-manifest.json";
 
-    private readonly HttpClient _httpClient;
+    private readonly HttpClient _downloadClient;
     private readonly ILogger<PlatformInstallRunner> _logger;
 
     public PlatformInstallRunner(HttpClient httpClient, ILogger<PlatformInstallRunner> logger)
     {
-        _httpClient = httpClient;
         _logger = logger;
+        // Dedicated HTTP/1.1 CDN download client: avoids HTTP/2 & HTTP/3 QUIC TLS multiplexing resets
+        // and 100s default timeouts on long multi-GB game downloads (e.g. Neverness / Kuro / Hypergryph CDNs).
+        var handler = new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.None,
+            ConnectTimeout = TimeSpan.FromSeconds(15),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(45),
+            MaxConnectionsPerServer = 16,
+        };
+        _downloadClient = new HttpClient(handler, disposeHandler: true)
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+            DefaultRequestVersion = HttpVersion.Version11,
+            DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+        };
+        if (httpClient.DefaultRequestHeaders.UserAgent.Count > 0)
+        {
+            foreach (var ua in httpClient.DefaultRequestHeaders.UserAgent)
+            {
+                _downloadClient.DefaultRequestHeaders.UserAgent.Add(ua);
+            }
+        }
     }
+
+    public void Dispose() => _downloadClient.Dispose();
 
     public async Task ExecuteAsync(
         PlatformInstallPlan plan,
@@ -35,7 +59,9 @@ public sealed class PlatformInstallRunner
         int maxConcurrency = 4,
         CancellationToken cancellationToken = default,
         bool forceFullMd5Verify = false,
-        IReadOnlyDictionary<string, (long Size, string? Md5)>? baselineManifest = null)
+        IReadOnlyDictionary<string, (long Size, string? Md5)>? baselineManifest = null,
+        Func<long>? getSpeedLimitBytesPerSecond = null,
+        Func<Stream?, Stream, Stream, CancellationToken, Task<bool>>? applyBinaryPatchAsync = null)
     {
         if (string.IsNullOrWhiteSpace(installDirectory))
         {
@@ -44,9 +70,7 @@ public sealed class PlatformInstallRunner
 
         Directory.CreateDirectory(installDirectory);
         string effectiveRoot = plan.IsPredownload
-            ? (plan.Mode == PlatformInstallMode.ArchiveParts
-                ? Path.Combine(installDirectory, "Diffs")
-                : Path.Combine(installDirectory, ".starward_predownload", plan.TargetVersion))
+            ? GetPredownloadPath(installDirectory, plan)
             : installDirectory;
         Directory.CreateDirectory(effectiveRoot);
         string stagingDir = plan.IsPredownload && plan.Mode == PlatformInstallMode.ArchiveParts
@@ -79,7 +103,7 @@ public sealed class PlatformInstallRunner
             progress.Report(new PlatformInstallProgress(
                 phase,
                 Interlocked.Read(ref completedBytes),
-                totalBytes,
+                Interlocked.Read(ref totalBytes),
                 Volatile.Read(ref completedFiles),
                 totalFiles,
                 currentSpeed,
@@ -108,6 +132,18 @@ public sealed class PlatformInstallRunner
             }
         }
 
+        // Locate any previously staged predownload directory so official updates reuse predownloaded files
+        string? predownloadStageDir = null;
+        if (!plan.IsPredownload)
+        {
+            var candidate = GetPredownloadPath(installDirectory, plan);
+            predownloadStageDir = Directory.Exists(candidate) ? candidate : null;
+            if (!string.IsNullOrWhiteSpace(predownloadStageDir))
+            {
+                Report(PlatformInstallPhase.Preparing, "检测到已预下载文件，正在校验并合并...", force: true);
+            }
+        }
+
         // Pre-resolve destinations & filter out O(1)-verified unchanged files
         var itemsToProcess = new List<(PlatformDownloadItem Item, string DestPath)>(plan.Items.Count);
         var downloadedArchives = new List<string>();
@@ -125,16 +161,42 @@ public sealed class PlatformInstallRunner
                 throw new InvalidDataException($"Unsafe target path: {item.RelativePath}");
             }
 
+            long expectedFinalSize = item.IsBinaryDiff && item.TargetSize > 0 ? item.TargetSize : item.Size;
+            string? expectedFinalMd5 = item.IsBinaryDiff && !string.IsNullOrWhiteSpace(item.TargetMd5) ? item.TargetMd5 : item.Md5;
+
+            // Promote matching predownloaded files directly into destination to avoid re-downloading
+            if (!string.IsNullOrWhiteSpace(predownloadStageDir))
+            {
+                string stagedCandidate = plan.Mode == PlatformInstallMode.ArchiveParts
+                    ? Path.Combine(predownloadStageDir, Path.GetFileName(item.RelativePath))
+                    : Path.Combine(predownloadStageDir, item.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+                if (File.Exists(stagedCandidate)
+                    && await IsFileValidAsync(stagedCandidate, expectedFinalSize, expectedFinalMd5, cancellationToken).ConfigureAwait(false))
+                {
+                    string? parent = Path.GetDirectoryName(destPath);
+                    if (!string.IsNullOrWhiteSpace(parent)) Directory.CreateDirectory(parent);
+                    if (!string.Equals(Path.GetFullPath(stagedCandidate), Path.GetFullPath(destPath), StringComparison.OrdinalIgnoreCase))
+                    {
+                        File.Move(stagedCandidate, destPath, overwrite: true);
+                    }
+                    if (plan.Mode == PlatformInstallMode.ArchiveParts)
+                    {
+                        lock (archiveLock) downloadedArchives.Add(destPath);
+                    }
+                    continue;
+                }
+            }
+
             string normalizedRel = item.RelativePath.Replace('\\', '/').TrimStart('/');
             if (!forceFullMd5Verify
                 && plan.Mode == PlatformInstallMode.FileManifest
                 && !plan.IsPredownload
                 && knownManifest.TryGetValue(normalizedRel, out var prev)
-                && prev.Size == item.Size
-                && !string.IsNullOrWhiteSpace(item.Md5)
-                && string.Equals(prev.Md5, item.Md5, StringComparison.OrdinalIgnoreCase)
+                && prev.Size == expectedFinalSize
+                && !string.IsNullOrWhiteSpace(expectedFinalMd5)
+                && string.Equals(prev.Md5, expectedFinalMd5, StringComparison.OrdinalIgnoreCase)
                 && File.Exists(destPath)
-                && new FileInfo(destPath).Length == item.Size)
+                && new FileInfo(destPath).Length == expectedFinalSize)
             {
                 // Unchanged in manifest & size matches on disk -> instant O(1) skip
                 continue;
@@ -161,7 +223,9 @@ public sealed class PlatformInstallRunner
                 await verifySem.WaitAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
-                    if (await IsFileValidAsync(pair.DestPath, pair.Item.Size, pair.Item.Md5, cancellationToken).ConfigureAwait(false))
+                    long expectedSize = pair.Item.IsBinaryDiff && pair.Item.TargetSize > 0 ? pair.Item.TargetSize : pair.Item.Size;
+                    string? expectedMd5 = pair.Item.IsBinaryDiff && !string.IsNullOrWhiteSpace(pair.Item.TargetMd5) ? pair.Item.TargetMd5 : pair.Item.Md5;
+                    if (await IsFileValidAsync(pair.DestPath, expectedSize, expectedMd5, cancellationToken).ConfigureAwait(false))
                     {
                         Interlocked.Add(ref completedBytes, Math.Max(0, pair.Item.Size));
                         Interlocked.Increment(ref completedFiles);
@@ -199,7 +263,8 @@ public sealed class PlatformInstallRunner
             Report(PlatformInstallPhase.Downloading, $"准备下载 {plan.GameName} v{plan.TargetVersion}（增量 {totalFiles} 个文件）...", force: true);
         }
 
-        using var semaphore = new SemaphoreSlim(Math.Clamp(maxConcurrency, 1, 8));
+        using var bandwidthLimiter = new AsyncBandwidthLimiter(getSpeedLimitBytesPerSecond);
+        using var semaphore = new SemaphoreSlim(Math.Clamp(maxConcurrency, 1, 16));
 
         var tasks = itemsToDownload.Select(async pair =>
         {
@@ -224,42 +289,138 @@ public sealed class PlatformInstallRunner
                     return;
                 }
 
-                string downloadPath = item.IsSingleEntryZip ? destPath + ".zip.tmp" : destPath;
-                await DownloadWithFailoverAsync(item, downloadPath, readBytes =>
+                // Binary diff path (e.g. Kuro .krpdiff / HDiffPatch) with automatic fallback to full file
+                if (item.IsBinaryDiff)
                 {
-                    Interlocked.Add(ref completedBytes, readBytes);
-                    Interlocked.Add(ref bytesSinceLastTick, readBytes);
-                    Report(PlatformInstallPhase.Downloading, $"正在下载：{item.RelativePath}");
-                }, cancellationToken).ConfigureAwait(false);
-
-                if (item.IsSingleEntryZip)
-                {
-                    if (!string.IsNullOrWhiteSpace(item.ZipMd5))
+                    bool patched = false;
+                    if (applyBinaryPatchAsync is not null
+                        && File.Exists(destPath)
+                        && (string.IsNullOrWhiteSpace(item.SourceFileMd5)
+                            || await IsFileValidAsync(destPath, 0, item.SourceFileMd5, cancellationToken).ConfigureAwait(false)))
                     {
-                        string actualZipMd5 = await ComputeMd5Async(downloadPath, cancellationToken).ConfigureAwait(false);
-                        if (!string.Equals(actualZipMd5, item.ZipMd5, StringComparison.OrdinalIgnoreCase))
+                        string diffPath = destPath + ".krpdiff.tmp";
+                        string patchedTemp = destPath + ".patched.tmp";
+                        try
                         {
-                            File.Delete(downloadPath);
-                            throw new InvalidDataException($"Zip MD5 mismatch for {item.RelativePath}: expected {item.ZipMd5}, actual {actualZipMd5}");
+                            await DownloadWithFailoverAsync(item, diffPath, readBytes =>
+                            {
+                                Interlocked.Add(ref completedBytes, readBytes);
+                                Interlocked.Add(ref bytesSinceLastTick, readBytes);
+                                Report(PlatformInstallPhase.Downloading, $"正在下载差分补丁：{item.RelativePath}");
+                            }, rollback => Interlocked.Add(ref completedBytes, -rollback), bandwidthLimiter, cancellationToken).ConfigureAwait(false);
+
+                            if (!string.IsNullOrWhiteSpace(item.Md5))
+                            {
+                                string diffMd5 = await ComputeMd5Async(diffPath, cancellationToken).ConfigureAwait(false);
+                                if (!string.Equals(diffMd5, item.Md5, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    throw new InvalidDataException($"Diff MD5 mismatch for {item.RelativePath}");
+                                }
+                            }
+
+                            Report(PlatformInstallPhase.Extracting, $"正在合并差分补丁：{item.RelativePath}");
+                            await using (var srcFs = new FileStream(destPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, true))
+                            await using (var diffFs = new FileStream(diffPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, true))
+                            await using (var outFs = new FileStream(patchedTemp, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024, true))
+                            {
+                                patched = await applyBinaryPatchAsync(srcFs, diffFs, outFs, cancellationToken).ConfigureAwait(false);
+                            }
+
+                            if (patched && await IsFileValidAsync(patchedTemp, item.TargetSize, item.TargetMd5, cancellationToken).ConfigureAwait(false))
+                            {
+                                File.Move(patchedTemp, destPath, overwrite: true);
+                            }
+                            else
+                            {
+                                patched = false;
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "Binary diff patch failed for {Path}; falling back to full file download.", item.RelativePath);
+                            patched = false;
+                        }
+                        finally
+                        {
+                            try { if (File.Exists(diffPath)) File.Delete(diffPath); } catch { }
+                            try { if (File.Exists(patchedTemp)) File.Delete(patchedTemp); } catch { }
                         }
                     }
-                    await Task.Run(() =>
-                    {
-                        using var archive = ZipFile.OpenRead(downloadPath);
-                        var entry = archive.Entries.FirstOrDefault(e => !string.IsNullOrEmpty(e.Name))
-                            ?? throw new InvalidDataException($"Empty zip archive for {item.RelativePath}");
-                        entry.ExtractToFile(destPath, overwrite: true);
-                    }, cancellationToken).ConfigureAwait(false);
-                    try { File.Delete(downloadPath); } catch { }
-                }
 
-                if (item.SourceRange is null && !string.IsNullOrWhiteSpace(item.Md5))
-                {
-                    string actualMd5 = await ComputeMd5Async(destPath, cancellationToken).ConfigureAwait(false);
-                    if (!string.Equals(actualMd5, item.Md5, StringComparison.OrdinalIgnoreCase))
+                    if (!patched)
                     {
-                        File.Delete(destPath);
-                        throw new InvalidDataException($"MD5 mismatch for {item.RelativePath}: expected {item.Md5}, actual {actualMd5}");
+                        if (string.IsNullOrWhiteSpace(item.FallbackPrimaryUrl))
+                        {
+                            throw new InvalidDataException($"差分补丁合并失败且无完整文件回退地址：{item.RelativePath}");
+                        }
+                        var fullItem = new PlatformDownloadItem(
+                            item.RelativePath,
+                            item.FallbackPrimaryUrl,
+                            item.FallbackBackupUrls ?? [],
+                            item.TargetSize > 0 ? item.TargetSize : item.Size,
+                            item.TargetMd5);
+                        Interlocked.Add(ref totalBytes, Math.Max(0, fullItem.Size));
+                        await DownloadWithFailoverAsync(fullItem, destPath, readBytes =>
+                        {
+                            Interlocked.Add(ref completedBytes, readBytes);
+                            Interlocked.Add(ref bytesSinceLastTick, readBytes);
+                            Report(PlatformInstallPhase.Downloading, $"回退下载完整文件：{item.RelativePath}");
+                        }, rollback => Interlocked.Add(ref completedBytes, -rollback), bandwidthLimiter, cancellationToken).ConfigureAwait(false);
+
+                        if (!string.IsNullOrWhiteSpace(fullItem.Md5))
+                        {
+                            string actualMd5 = await ComputeMd5Async(destPath, cancellationToken).ConfigureAwait(false);
+                            if (!string.Equals(actualMd5, fullItem.Md5, StringComparison.OrdinalIgnoreCase))
+                            {
+                                File.Delete(destPath);
+                                throw new InvalidDataException($"MD5 mismatch for {item.RelativePath}: expected {fullItem.Md5}, actual {actualMd5}");
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    string downloadPath = item.IsSingleEntryZip ? destPath + ".zip.tmp" : destPath;
+                    await DownloadWithFailoverAsync(item, downloadPath, readBytes =>
+                    {
+                        Interlocked.Add(ref completedBytes, readBytes);
+                        Interlocked.Add(ref bytesSinceLastTick, readBytes);
+                        Report(PlatformInstallPhase.Downloading, $"正在下载：{item.RelativePath}");
+                    }, rollback => Interlocked.Add(ref completedBytes, -rollback), bandwidthLimiter, cancellationToken).ConfigureAwait(false);
+
+                    if (item.IsSingleEntryZip)
+                    {
+                        if (!string.IsNullOrWhiteSpace(item.ZipMd5))
+                        {
+                            string actualZipMd5 = await ComputeMd5Async(downloadPath, cancellationToken).ConfigureAwait(false);
+                            if (!string.Equals(actualZipMd5, item.ZipMd5, StringComparison.OrdinalIgnoreCase))
+                            {
+                                File.Delete(downloadPath);
+                                throw new InvalidDataException($"Zip MD5 mismatch for {item.RelativePath}: expected {item.ZipMd5}, actual {actualZipMd5}");
+                            }
+                        }
+                        await Task.Run(() =>
+                        {
+                            using var archive = ZipFile.OpenRead(downloadPath);
+                            var entry = archive.Entries.FirstOrDefault(e => !string.IsNullOrEmpty(e.Name))
+                                ?? throw new InvalidDataException($"Empty zip archive for {item.RelativePath}");
+                            entry.ExtractToFile(destPath, overwrite: true);
+                        }, cancellationToken).ConfigureAwait(false);
+                        try { File.Delete(downloadPath); } catch { }
+                    }
+
+                    if (item.SourceRange is null && !string.IsNullOrWhiteSpace(item.Md5))
+                    {
+                        string actualMd5 = await ComputeMd5Async(destPath, cancellationToken).ConfigureAwait(false);
+                        if (!string.Equals(actualMd5, item.Md5, StringComparison.OrdinalIgnoreCase))
+                        {
+                            File.Delete(destPath);
+                            throw new InvalidDataException($"MD5 mismatch for {item.RelativePath}: expected {item.Md5}, actual {actualMd5}");
+                        }
                     }
                 }
 
@@ -290,6 +451,10 @@ public sealed class PlatformInstallRunner
                     await Task.Run(() => ZipFile.ExtractToDirectory(archivePath, effectiveRoot, overwriteFiles: true), cancellationToken).ConfigureAwait(false);
                 }
             }
+            if (plan.DeleteFiles is { Count: > 0 })
+            {
+                DeleteObsoleteFiles(installDirectory, plan.DeleteFiles);
+            }
             try
             {
                 Directory.Delete(stagingDir, recursive: true);
@@ -313,257 +478,20 @@ public sealed class PlatformInstallRunner
             {
                 string preMarker = Path.Combine(installDirectory, PredownloadMarkerFile);
                 if (File.Exists(preMarker)) File.Delete(preMarker);
+                if (!string.IsNullOrWhiteSpace(predownloadStageDir) && Directory.Exists(predownloadStageDir))
+                {
+                    // Only verified files have been moved. Preserve unrelated or incomplete files.
+                    if (!Directory.EnumerateFileSystemEntries(predownloadStageDir).Any())
+                        Directory.Delete(predownloadStageDir, recursive: false);
+                }
+                string preRoot = Path.Combine(installDirectory, ".starward_predownload");
+                if (Directory.Exists(preRoot) && !Directory.EnumerateFileSystemEntries(preRoot).Any())
+                {
+                    Directory.Delete(preRoot, recursive: false);
+                }
             }
             catch { }
             Report(PlatformInstallPhase.Completed, $"安装完成：{plan.GameName} v{plan.TargetVersion}", force: true);
         }
     }
-
-    private async Task DownloadWithFailoverAsync(
-        PlatformDownloadItem item,
-        string destPath,
-        Action<long> onBytesRead,
-        CancellationToken cancellationToken)
-    {
-        var urls = new List<string> { item.PrimaryUrl };
-        foreach (var b in item.BackupUrls)
-        {
-            if (!string.IsNullOrWhiteSpace(b) && !urls.Contains(b, StringComparer.OrdinalIgnoreCase))
-            {
-                urls.Add(b);
-            }
-        }
-
-        string partPath = destPath + ".part";
-        Exception? lastError = null;
-
-        foreach (string url in urls)
-        {
-            try
-            {
-                if (item.SourceRange is { } range)
-                {
-                    // A partial response must never be mistaken for the whole container
-                    // or overwrite a working file before its own checksum has passed.
-                    using var slice = new HttpRequestMessage(HttpMethod.Get, url);
-                    long end = checked(range.Offset + item.Size - 1);
-                    slice.Headers.Range = new RangeHeaderValue(range.Offset, end);
-                    using var result = await _httpClient.SendAsync(slice, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-                    var received = result.Content.Headers.ContentRange;
-                    if (result.StatusCode != HttpStatusCode.PartialContent ||
-                        received?.From != range.Offset || received.To != end || received.Length != range.ContainerSize ||
-                        (result.Content.Headers.ContentLength is long length && length != item.Size))
-                        throw new InvalidDataException($"Invalid CDN range for {item.RelativePath}: {result.StatusCode} {received}");
-
-                    string temp = destPath + "." + Guid.NewGuid().ToString("N") + ".part";
-                    try
-                    {
-                        await StreamToFileAsync(result, temp, false, onBytesRead, cancellationToken).ConfigureAwait(false);
-                        if (!await IsFileValidAsync(temp, item.Size, item.Md5, cancellationToken).ConfigureAwait(false))
-                            throw new InvalidDataException($"Invalid package entry: {item.RelativePath}");
-                        cancellationToken.ThrowIfCancellationRequested();
-                        File.Move(temp, destPath, overwrite: true);
-                        return;
-                    }
-                    finally
-                    {
-                        File.Delete(temp);
-                    }
-                }
-                long existingLength = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
-                if (item.Size > 0 && existingLength > item.Size)
-                {
-                    File.Delete(partPath);
-                    existingLength = 0;
-                }
-
-                using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                if (existingLength > 0)
-                {
-                    request.Headers.Range = new RangeHeaderValue(existingLength, null);
-                }
-
-                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-                if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && existingLength > 0)
-                {
-                    File.Delete(partPath);
-                    existingLength = 0;
-                    using var retryReq = new HttpRequestMessage(HttpMethod.Get, url);
-                    using var retryResp = await _httpClient.SendAsync(retryReq, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-                    retryResp.EnsureSuccessStatusCode();
-                    await StreamToFileAsync(retryResp, partPath, append: false, onBytesRead, cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    response.EnsureSuccessStatusCode();
-                    bool append = existingLength > 0 && response.StatusCode == HttpStatusCode.PartialContent;
-                    if (append)
-                    {
-                        onBytesRead(existingLength);
-                    }
-                    await StreamToFileAsync(response, partPath, append, onBytesRead, cancellationToken).ConfigureAwait(false);
-                }
-
-                File.Move(partPath, destPath, overwrite: true);
-                return;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                lastError = ex;
-                _logger.LogWarning(ex, "Download failed from {Url}, trying fallback if available.", url);
-            }
-        }
-
-        throw lastError ?? new HttpRequestException($"Failed to download {item.RelativePath}");
-    }
-
-    private static async Task StreamToFileAsync(
-        HttpResponseMessage response,
-        string partPath,
-        bool append,
-        Action<long> onBytesRead,
-        CancellationToken cancellationToken)
-    {
-        await using var netStream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        await using var fileStream = new FileStream(
-            partPath,
-            append ? FileMode.Append : FileMode.Create,
-            FileAccess.Write,
-            FileShare.None,
-            bufferSize: 128 * 1024,
-            useAsync: true);
-
-        byte[] buffer = new byte[128 * 1024];
-        int read;
-        while ((read = await netStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
-        {
-            await fileStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
-            onBytesRead(read);
-        }
-    }
-
-    private static async Task<bool> IsFileValidAsync(string path, long expectedSize, string? expectedMd5, CancellationToken cancellationToken)
-    {
-        if (!File.Exists(path))
-        {
-            return false;
-        }
-        var fi = new FileInfo(path);
-        if (expectedSize > 0 && fi.Length != expectedSize)
-        {
-            return false;
-        }
-        if (!string.IsNullOrWhiteSpace(expectedMd5))
-        {
-            string actual = await ComputeMd5Async(path, cancellationToken).ConfigureAwait(false);
-            return string.Equals(actual, expectedMd5, StringComparison.OrdinalIgnoreCase);
-        }
-        return true;
-    }
-
-    private static async Task<string> ComputeMd5Async(string path, CancellationToken cancellationToken)
-    {
-        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        byte[] hash = await MD5.HashDataAsync(fs, cancellationToken).ConfigureAwait(false);
-        return Convert.ToHexStringLower(hash);
-    }
-
-    private static async Task WriteManifestCacheAsync(string installDir, IReadOnlyList<PlatformDownloadItem> items, CancellationToken cancellationToken)
-    {
-        try
-        {
-            var map = new Dictionary<string, ManifestCacheEntry>(StringComparer.OrdinalIgnoreCase);
-            foreach (var item in items)
-            {
-                string key = item.RelativePath.Replace('\\', '/').TrimStart('/');
-                map[key] = new ManifestCacheEntry(item.Size, item.Md5);
-            }
-            string path = Path.Combine(installDir, ManifestCacheFile);
-            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(map), cancellationToken).ConfigureAwait(false);
-        }
-        catch { }
-    }
-
-    private static Dictionary<string, ManifestCacheEntry>? ReadManifestCache(string installDir)
-    {
-        string path = Path.Combine(installDir, ManifestCacheFile);
-        if (!File.Exists(path))
-        {
-            return null;
-        }
-        try
-        {
-            return JsonSerializer.Deserialize<Dictionary<string, ManifestCacheEntry>>(File.ReadAllText(path));
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private sealed record ManifestCacheEntry(long Size, string? Md5);
-
-    public static async Task WriteVersionMarkerAsync(string installDir, string gameId, string version, CancellationToken cancellationToken = default)
-    {
-        var marker = new VersionMarker(gameId, version, DateTimeOffset.UtcNow);
-        string path = Path.Combine(installDir, VersionMarkerFile);
-        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(marker), cancellationToken).ConfigureAwait(false);
-    }
-
-    public static Version? ReadVersionMarker(string installDir)
-    {
-        string path = Path.Combine(installDir, VersionMarkerFile);
-        if (!File.Exists(path))
-        {
-            return null;
-        }
-        try
-        {
-            var marker = JsonSerializer.Deserialize<VersionMarker>(File.ReadAllText(path));
-            if (BasePlatformClient.TryParseLooseVersion(marker?.Version, out var parsed))
-            {
-                return parsed;
-            }
-        }
-        catch { }
-        return null;
-    }
-
-    public static async Task WritePredownloadMarkerAsync(string installDir, string gameId, string version, string stagingDir, CancellationToken cancellationToken = default)
-    {
-        var marker = new PredownloadMarker(gameId, version, stagingDir, DateTimeOffset.UtcNow);
-        string path = Path.Combine(installDir, PredownloadMarkerFile);
-        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(marker), cancellationToken).ConfigureAwait(false);
-    }
-
-    public static Version? ReadPredownloadVersionMarker(string? installDir)
-    {
-        if (string.IsNullOrWhiteSpace(installDir))
-        {
-            return null;
-        }
-        string path = Path.Combine(installDir, PredownloadMarkerFile);
-        if (!File.Exists(path))
-        {
-            return null;
-        }
-        try
-        {
-            var marker = JsonSerializer.Deserialize<PredownloadMarker>(File.ReadAllText(path));
-            if (BasePlatformClient.TryParseLooseVersion(marker?.Version, out var parsed))
-            {
-                return parsed;
-            }
-        }
-        catch { }
-        return null;
-    }
-
-    private sealed record PredownloadMarker(string GameId, string Version, string StagingDir, DateTimeOffset CompletedAtUtc);
-
-    private sealed record VersionMarker(string GameId, string Version, DateTimeOffset UpdatedAt);
 }
