@@ -98,8 +98,6 @@ jobs:
           }
 
           $notes = @"
-          ## Starward+ $tag
-
           ### 更新内容
           $changelog
 
